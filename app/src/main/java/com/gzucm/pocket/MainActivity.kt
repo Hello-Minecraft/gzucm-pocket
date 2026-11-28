@@ -89,13 +89,18 @@ class MainActivity : ComponentActivity() {
     }
 
     /**
-     * 回到前台就刷一遍桌面部件。
+     * 回到前台就刷一遍桌面部件，并补发今天漏掉的天气提醒。
      *
      * 这是所有刷新触发点里最可靠的一个：用户刚在 App 里看过课表，
      * 桌面就不该还停在旧内容上（后台被杀、隔夜没刷新这些事在这里补齐）。
      *
-     * 放后台线程：要读一次 SharedPreferences、再给每个实例构造 RemoteViews，
-     * 虽然不重，也没必要占 onResume 的主线程。
+     * 补发也挂在这里：8 点没网、闹钟被省电压过 3 小时、App 被强停，今天那条就没了。
+     * 用户下次打开 App 就是最好的补救时机 —— 前提是还没过补发窗口（早晨到 12:00、晚上到当天结束）。
+     *
+     * 两条各起一个线程：补发要联网，慢起来好几秒，不能拖慢桌面部件刷新。
+     *
+     * onResume 在旋转屏幕、从设置页返回时也会走，但重复调用是安全的：
+     * [WeatherAlert.fire] 内部有「同一天只发一次」，第二次进来直接被挡掉。
      */
     override fun onResume() {
         super.onResume()
@@ -103,6 +108,12 @@ class MainActivity : ComponentActivity() {
         Thread {
             runCatching { com.gzucm.pocket.widget.WidgetUpdate.refreshAll(app) }
                 .onFailure { android.util.Log.w("Widget", "App 打开后刷新部件失败", it) }
+        }.start()
+
+        Thread {
+            runCatching {
+                kotlinx.coroutines.runBlocking { com.gzucm.pocket.core.WeatherAlert.catchUp(app) }
+            }.onFailure { android.util.Log.w("WeatherAlert", "前台补发失败", it) }
         }.start()
     }
 }

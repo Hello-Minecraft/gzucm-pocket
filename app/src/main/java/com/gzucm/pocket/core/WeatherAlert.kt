@@ -161,6 +161,61 @@ object WeatherAlert {
         return if (today.isAfter(now)) today else today.plusDays(1)
     }
 
+    /**
+     * 今天这条提醒的补发窗口 `(到点时刻, 截止时刻)`；时间解析不了返回 null。
+     *
+     * 两个截止时间不一样，因为两条提醒的语义不一样：
+     *
+     *   · **早晨卡在 12:00**：08:00 这条是「出门前知道穿什么、要不要带伞」，
+     *     中午以后人已经在路上甚至回来了，再说「今天比昨天冷」没有一点用。
+     *     用户如果把早晨提醒自己改到了 12:00 以后（比如 13:00），中午这条界线就不成立了，
+     *     改成「到点后 4 小时」—— 至少别让今天这条彻底不发。
+     *   · **晚上到 23:59:59**：这条讲的是「明天带不带伞」，
+     *     当天多晚补都还有意义；一过零点，「明天」就变成「今天」，得按新的一天重新算，
+     *     所以窗口就停在当天结束。
+     */
+    private fun catchUpWindow(
+        now: LocalDateTime,
+        reminderTime: String,
+        morning: Boolean,
+    ): Pair<LocalDateTime, LocalDateTime>? {
+        val t = runCatching { LocalTime.parse(reminderTime.trim()) }.getOrNull() ?: return null
+        val day = now.toLocalDate()
+        val due = day.atTime(t)
+        val endOfDay = day.atTime(23, 59, 59)
+        val deadline = if (!morning) {
+            endOfDay
+        } else {
+            val noon = day.atTime(12, 0)
+            // 13:00 这种「自己改到中午以后」的配置兜底成 4 小时，
+            // 但要 coerce 回当天：23:30 + 4h 会跨到明天，窗口就没有意义了
+            if (due.isAfter(noon)) minOf(due.plusHours(4), endOfDay) else noon
+        }
+        return due to deadline
+    }
+
+    /**
+     * 这条提醒今天还该不该补发。
+     *
+     * 补发只解决「闹钟没响成」：没网、被省电策略压过 3 小时、App 被强停导致闹钟全废。
+     * 判据全部是本地状态，不联网 —— 真正的取天气在 [fire] 里。
+     *
+     * @param lastSentDate 上一次真发出去的日期（yyyy-MM-dd），null 表示从没发过
+     */
+    fun shouldCatchUp(
+        now: LocalDateTime,
+        reminderTime: String,
+        lastSentDate: String?,
+        morning: Boolean,
+    ): Boolean {
+        // 今天已经发过就没什么可补的（闹钟重排、改时间都可能触发第二次）
+        if (lastSentDate == now.toLocalDate().toString()) return false
+        val (due, deadline) = catchUpWindow(now, reminderTime, morning) ?: return false
+        // 还没到点：闹钟自己会发，补发插进去只会提前弹
+        if (!now.isAfter(due)) return false
+        return now.isBefore(deadline)
+    }
+
     private fun millisOf(t: LocalDateTime): Long =
         t.atZone(ZoneId.systemDefault()).toInstant().toEpochMilli()
 
@@ -318,6 +373,8 @@ object WeatherAlert {
         val today = LocalDate.now()
         val todayIso = today.toString()
 
+        // whenAt > 0 才查「迟到 3 小时」：那是闹钟路径（Receiver 带预定时刻）。
+        // 补发（[catchUp]）传 0，表示「迟到与否由调用方按补发窗口判断」，这里不再拦。
         if (whenAt > 0 && System.currentTimeMillis() - whenAt > LATE_LIMIT_MS) {
             android.util.Log.i(TAG, "$kind 迟到太久，跳过")
             return
@@ -343,6 +400,71 @@ object WeatherAlert {
             // 失败一律静默 —— 这个提醒本来就不是必须的
             Composed.NoWeather -> android.util.Log.i(TAG, "$kind 取天气失败，跳过：${Weather.lastError}")
             Composed.Nothing -> android.util.Log.i(TAG, "$kind 没有要发的内容，跳过")
+        }
+    }
+
+    /**
+     * 回到前台时补发今天漏掉的那一条。
+     *
+     * 闹钟有三条路会漏：8 点没网（[fire] 取天气失败就静默、不写日期）、
+     * 被省电策略压过 [LATE_LIMIT_MS]、App 被强停后闹钟全废（冷启动只重排明天）。
+     * 用户下次打开 App 时如果还没过补发窗口，就在这里补上 —— 见 [shouldCatchUp]。
+     *
+     * 传 `whenAt = 0` 走 [fire] 的补发通道：迟到判断交给 [shouldCatchUp]，
+     * 不套闹钟那条 3 小时上限（早上 8 点漏到 11 点，对闹钟算迟到，对补发还算及时）。
+     *
+     * 每条路径都打日志：补发只发生一次、就在用户眼前，以后排查「为什么没弹」只能靠这几行。
+     */
+    suspend fun catchUp(ctx: Context) {
+        val app = ctx.applicationContext
+        if (!Weather.enabled) {
+            android.util.Log.i(TAG, "补发跳过：没配天气服务")
+            return
+        }
+
+        val store = WeatherAlertStore(app)
+        val now = LocalDateTime.now()
+        val todayIso = now.toLocalDate().toString()
+
+        if (store.morningOn) {
+            catchUpOne(app, now, todayIso, store.morningTime, store.lastMorningDate, morning = true)
+        }
+        if (store.eveningOn) {
+            catchUpOne(app, now, todayIso, store.eveningTime, store.lastEveningDate, morning = false)
+        }
+    }
+
+    private suspend fun catchUpOne(
+        app: Context,
+        now: LocalDateTime,
+        todayIso: String,
+        reminderTime: String,
+        lastSentDate: String?,
+        morning: Boolean,
+    ) {
+        val kind = if (morning) KIND_MORNING else KIND_EVENING
+        if (!shouldCatchUp(now, reminderTime, lastSentDate, morning)) {
+            android.util.Log.i(TAG, "$kind 不补发：${skipReason(now, reminderTime, lastSentDate, todayIso, morning)}")
+            return
+        }
+        android.util.Log.i(TAG, "$kind 补发：设定 $reminderTime，今天还没发过")
+        fire(app, kind, 0L)
+    }
+
+    /** 只是给 [catchUpOne] 的日志写原因，判断本身在 [shouldCatchUp] 里 */
+    private fun skipReason(
+        now: LocalDateTime,
+        reminderTime: String,
+        lastSentDate: String?,
+        todayIso: String,
+        morning: Boolean,
+    ): String {
+        val win = catchUpWindow(now, reminderTime, morning)
+        return when {
+            lastSentDate == todayIso -> "今天已经发过"
+            win == null -> "提醒时间「$reminderTime」解析不了"
+            !now.isAfter(win.first) -> "还没到点"
+            else -> "已过补发截止 ${win.second.toLocalTime()}"
         }
     }
 

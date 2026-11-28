@@ -153,6 +153,59 @@ class WeatherAlertTest {
         assertNull(WeatherAlert.nextTrigger("早上八点", LocalDateTime.of(2026, 11, 26, 7, 0)))
     }
 
+    // ── 补发窗口 ────────────────────────────────────────────────────
+
+    @Test
+    fun `过了八点今天还没发过就补发`() {
+        val now = LocalDateTime.of(2026, 11, 28, 9, 0)
+        assertTrue(WeatherAlert.shouldCatchUp(now, "08:00", "2026-11-27", morning = true))
+        // 从没发过（首次装、强停过）同样补
+        assertTrue(WeatherAlert.shouldCatchUp(now, "08:00", null, morning = true))
+    }
+
+    @Test
+    fun `今天已经发过就不补`() {
+        val now = LocalDateTime.of(2026, 11, 28, 9, 0)
+        assertFalse(WeatherAlert.shouldCatchUp(now, "08:00", "2026-11-28", morning = true))
+        assertFalse(WeatherAlert.shouldCatchUp(now, "22:00", "2026-11-28", morning = false))
+    }
+
+    @Test
+    fun `还没到点不补`() {
+        val now = LocalDateTime.of(2026, 11, 28, 7, 0)
+        assertFalse(WeatherAlert.shouldCatchUp(now, "08:00", null, morning = true))
+    }
+
+    @Test
+    fun `早晨补发卡在中午十二点`() {
+        // 11:59 还在窗口里
+        assertTrue(WeatherAlert.shouldCatchUp(LocalDateTime.of(2026, 11, 28, 11, 59), "08:00", null, morning = true))
+        // 12:00 整已经不补：窗口是「到点之后、截止之前」，两头都不含
+        assertFalse(WeatherAlert.shouldCatchUp(LocalDateTime.of(2026, 11, 28, 12, 0), "08:00", null, morning = true))
+    }
+
+    @Test
+    fun `早晨提醒被改到中午以后按四小时窗口`() {
+        // 13:00 的提醒：截止 = 17:00
+        assertTrue(WeatherAlert.shouldCatchUp(LocalDateTime.of(2026, 11, 28, 15, 0), "13:00", null, morning = true))
+        assertFalse(WeatherAlert.shouldCatchUp(LocalDateTime.of(2026, 11, 28, 17, 30), "13:00", null, morning = true))
+    }
+
+    @Test
+    fun `晚上补发一直到当天结束`() {
+        // 22:00 的提醒，23:30 打开 App 还来得及说「明天带伞」
+        assertTrue(WeatherAlert.shouldCatchUp(LocalDateTime.of(2026, 11, 28, 23, 30), "22:00", null, morning = false))
+        // 过了零点就是新的一天：昨晚那条不再补，今天 22:00 也还没到
+        assertFalse(WeatherAlert.shouldCatchUp(LocalDateTime.of(2026, 11, 29, 0, 5), "22:00", null, morning = false))
+    }
+
+    @Test
+    fun `时间字符串坏掉不补`() {
+        val now = LocalDateTime.of(2026, 11, 28, 9, 0)
+        assertFalse(WeatherAlert.shouldCatchUp(now, "25:99", null, morning = true))
+        assertFalse(WeatherAlert.shouldCatchUp(now, "早上八点", null, morning = true))
+    }
+
     // ── 快照保留窗口 ────────────────────────────────────────────────
 
     @Test
