@@ -42,6 +42,7 @@ import androidx.compose.runtime.key
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.rotate
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.text.font.FontWeight
@@ -740,6 +741,30 @@ private fun TasksSection(
         )
         Spacer(Modifier.height(6.dp))
     }
+    /*
+     * 折叠（2026-12-01 致辉：班级日程导进来的条目一多，这一块能把首页撑出好几屏）。
+     *
+     * 默认只露前三条，多的收进底下一行「展开 · 还有 N 条」。
+     * 顺序沿用下面那三段，所以露出来的正好是最该看的：逾期的、今天到期的，然后才是日程。
+     * 已完成的本来就沉底，折叠时自然被收着 —— 首页更干净，要取消完成就点「展开」。
+     *
+     * 状态就放这一处、不往上提：它只描述「这一块画多长」，跟数据无关。
+     * 切到明天也不重置，跟「我刚才是想全看」的意图一致。
+     */
+    var expanded by remember { mutableStateOf(false) }
+    val pending = taskCards.filter { it.doneAt == null }
+    val done = taskCards.filter { it.doneAt != null }
+    val total = pending.size + agenda.size + done.size
+    /*
+     * 余量法而不是每段各自 subList：三段有各自的过滤条件，用「还剩几条能画」串起来
+     * 最不容易在边界上写错（展开时余量给 MAX，take 就退化成「全要」）。
+     */
+    var left = if (expanded) Int.MAX_VALUE else TaskFoldCount
+    val showPending = pending.take(left).also { left -= it.size }
+    val showAgenda = agenda.take(left).also { left -= it.size }
+    val showDone = done.take(left)
+    val hidden = total - (showPending.size + showAgenda.size + showDone.size)
+
     Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
         /*
          * 顺序：未完成任务 → 日程 → 已完成任务（变淡沉底）。
@@ -749,7 +774,7 @@ private fun TasksSection(
          * 想改回来直接再点一下勾 —— 比一闪而过的撤销条好用。
          * key 仍然保留：已完成项还在列表里、位置会变，没 key 会串状态。
          */
-        taskCards.filter { it.doneAt == null }.forEach { o ->
+        showPending.forEach { o ->
             key("task|" + o.key) {
                 com.gzucm.pocket.ui.schedule.AgendaDayCard(
                     occurrence = o,
@@ -758,7 +783,7 @@ private fun TasksSection(
                 )
             }
         }
-        agenda.forEach { o ->
+        showAgenda.forEach { o ->
             key("agenda|" + o.key) {
                 com.gzucm.pocket.ui.schedule.AgendaDayCard(
                     occurrence = o,
@@ -766,7 +791,7 @@ private fun TasksSection(
                 )
             }
         }
-        taskCards.filter { it.doneAt != null }.forEach { o ->
+        showDone.forEach { o ->
             key("done|" + o.key) {
                 com.gzucm.pocket.ui.schedule.AgendaDayCard(
                     occurrence = o,
@@ -775,8 +800,47 @@ private fun TasksSection(
                 )
             }
         }
+        /*
+         * 展开 / 收起那一行。只在真的被折叠过（总数超过三条）时出现 ——
+         * 条目本来就少的话，不留一行多余的字。
+         */
+        if (total > TaskFoldCount) {
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .clip(G3CornerShape(12.dp))
+                    .clickable { expanded = !expanded }
+                    .padding(vertical = 9.dp),
+                horizontalArrangement = Arrangement.Center,
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Text(
+                    if (expanded) "收起" else "展开 · 还有 $hidden 条",
+                    fontSize = 12.sp,
+                    color = scheme.primary,
+                )
+                Spacer(Modifier.width(2.dp))
+                Icon(
+                    AppIcons.KeyboardArrowDown,
+                    contentDescription = if (expanded) "收起" else "展开",
+                    tint = scheme.primary,
+                    modifier = Modifier
+                        .size(15.dp)
+                        .rotate(if (expanded) 180f else 0f),
+                )
+            }
+        }
     }
 }
+
+/**
+ * 待办与日程默认露出几条（2026-12-01 致辉：默认三条，多的收起来点「展开」）。
+ *
+ * 取 3 的由来：首页一屏大致放得下三条卡片，再往下就得滚了。
+ * 这一块是「今天要交什么」的速览，不是清单本体的替代品 ——
+ * 要看全都在「我的日程」里。
+ */
+private const val TaskFoldCount = 3
 
 /** 橙色提示：浅色下压深一档，11sp 的小字才不会发飘 */
 private val WarnOrangeLight = Color(0xFFB2620C)
