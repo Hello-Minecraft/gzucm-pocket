@@ -527,9 +527,13 @@ class TimelineWidget : BaseWidgetProvider() {
         snapshot: WidgetSnapshotData?,
         now: LocalDateTime,
     ) {
-        views.setTextViewText(R.id.widget_header, WidgetRender.header(snapshot, now.toLocalDate()))
-
         val data = WidgetRender.todayCourses(snapshot, now, maxRows(context, appWidgetId))
+        // 展示的是未来某天（今天没课 / 已上完，取未来 7 天第一个有课日）时，
+        // 表头换成那天的日期 —— 否则用户会以为桌面上是今天的课
+        views.setTextViewText(
+            R.id.widget_header,
+            WidgetRender.header(snapshot, data.shownDay ?: now.toLocalDate()),
+        )
         if (data.emptyText != null) {
             ROW_IDS.forEach { views.setViewVisibility(it, View.GONE) }
             views.setViewVisibility(R.id.widget_empty, View.VISIBLE)

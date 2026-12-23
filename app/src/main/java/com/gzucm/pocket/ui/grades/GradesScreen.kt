@@ -1,9 +1,12 @@
 package com.gzucm.pocket.ui.grades
 
 import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.background
+import androidx.compose.foundation.basicMarquee
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
@@ -24,6 +27,7 @@ import com.gzucm.pocket.ui.components.G3CornerShape
 import com.gzucm.pocket.ui.components.micaPanel
 import com.gzucm.pocket.ui.components.micaPanelColor
 import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
@@ -51,11 +55,17 @@ import androidx.compose.ui.text.style.TextOverflow
 import kotlin.math.roundToInt
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import com.gzucm.pocket.core.ClassicExam
+import com.gzucm.pocket.core.ClassicExamSession
 import com.gzucm.pocket.core.CourseGrade
 import com.gzucm.pocket.core.FitnessGrade
 import com.gzucm.pocket.core.LevelGrade
+import com.gzucm.pocket.ui.components.CenterDialog
+import com.gzucm.pocket.ui.components.DialogPrimaryButton
+import com.gzucm.pocket.ui.components.DialogSecondaryButton
 import com.gzucm.pocket.ui.components.Fmt
 import com.gzucm.pocket.ui.components.LocalFloatingBarInset
+import com.gzucm.pocket.ui.icons.AppIcons
 
 internal enum class Tab(val label: String) {
     Course("课程成绩"), Level("考级"), Fitness("体测")
@@ -95,8 +105,43 @@ fun GradesScreen(
      * 给截图测试切到体测页用，正常运行保持默认 0。
      */
     initialTabIndex: Int = 0,
+    /**
+     * 此刻正处于查询窗口内的「中医药经典能力等级考试」（窗口外 / 已过期传 null）。
+     *
+     * 默认 null：截图测试、预览这些老调用点不会突然多出横幅和弹窗。
+     * 由 RootScreen 用 `ClassicExam.activeAt(now)` 现算后传进来 ——
+     * 窗口期外为 null，横幅和弹窗都不出现。
+     */
+    examSession: ClassicExamSession? = null,
+    /**
+     * 本期是否已经点过「不再提醒」。
+     *
+     * **只决定要不要弹窗**，不影响考级页横幅：用户确认过「不再提醒」之后
+     * 考级页顶部那条滚动横幅仍然保留，直到窗口关闭。
+     */
+    examDismissed: Boolean = false,
+    /** 点横幅 / 弹窗主按钮「去查询」：打开内置浏览器查成绩（不记「不再提醒」） */
+    onOpenExamQuery: () -> Unit = {},
+    /** 弹窗次按钮「不再提醒」：记下本期 id，下次进成绩页不再弹 */
+    onExamNeverRemind: () -> Unit = {},
 ) {
     var tab by remember { mutableStateOf(Tab.entries.getOrElse(initialTabIndex) { Tab.Course }) }
+
+    /*
+     * 弹窗「每次进入成绩页最多弹一次」。
+     *
+     * 初值按**期次 id** 算（remember(examSession?.id)）：
+     *   · 进入成绩页时窗口已开着 → 初值 true（没点过不再提醒的话）立即弹；
+     *   · 进入时还没到窗口 / 远端期次配置还没拉回来（examSession == null），
+     *     之后云端配置到达、activeAt 算出非空 → id 从 null 变成 "2027H1"，
+     *     remember 重新初始化，照样补弹一次（2026-12-23 云端化后必须处理这个时序）；
+     *   · 同一期次内重组、加载状态变化不会重算；点遮罩 / 返回 / 两个按钮都只是把
+     *     本地开关置 false，不写「不再提醒」；窗口关闭（id → null）自然复位；
+     *   · 离开成绩页（切走 Tab 或退出成绩页）组合销毁，下次再进重新判定。
+     */
+    var examDialogOpen by remember(examSession?.id) {
+        mutableStateOf(examSession != null && !examDismissed)
+    }
 
     Column(
         Modifier
@@ -212,6 +257,25 @@ fun GradesScreen(
             }
         }
 
+        /*
+         * 考级页顶部滚动横幅：只要窗口开着就显示，与「不再提醒」无关。
+         *
+         * 放在这里而不是 LevelTab 里面：LevelTab 在考级成绩为空时直接 return
+         * EmptyBox —— 而教务系统里通常压根没有这个国家考试的成绩，横幅必须
+         * 在「暂无考级成绩」之上照样看得到。放在 when 之前也顺带盖住了
+         * 「课程成绩还在加载」那一刻切到考级页的情形。
+         */
+        if (tab == Tab.Level && examSession != null) {
+            ExamBanner(
+                session = examSession,
+                onClick = onOpenExamQuery,
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 18.dp)
+                    .padding(bottom = 8.dp),
+            )
+        }
+
         when {
             loading && grades.isEmpty() -> {
                 Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
@@ -258,6 +322,131 @@ fun GradesScreen(
             tab == Tab.Level -> LevelTab(levels, needLogin, onOpenLogin)
             else -> FitnessTab(fitness, needLogin, onOpenLogin)
         }
+    }
+
+    /*
+     * 成绩页弹窗提醒。Dialog 自己是一个独立窗口，不受上面 Column 的布局约束。
+     *
+     * 三个出口的语义（2026-12-23 用户定稿）：
+     *   · 点遮罩 / 返回键 → 只关弹窗，不写任何标记（本次进入不再弹，下次进来还会弹）
+     *   · 主按钮「去查询」 → 关弹窗 + 内置浏览器打开官方查询页，同样不写标记
+     *   · 次按钮「不再提醒」 → 关弹窗 + 记下本期 id；考级页横幅仍保留到窗口结束
+     */
+    if (examDialogOpen && examSession != null) {
+        ExamReminderDialog(
+            session = examSession,
+            onDismiss = { examDialogOpen = false },
+            onQuery = {
+                examDialogOpen = false
+                onOpenExamQuery()
+            },
+            onNeverRemind = {
+                examDialogOpen = false
+                onExamNeverRemind()
+            },
+        )
+    }
+}
+
+/**
+ * 经典等级考成绩已出：居中弹窗。
+ *
+ * 正文三行各司其职：
+ *   1. 查询时间（主色加粗）—— 用户最先要确认的就是「现在还能不能查」
+ *   2. 用户原话提醒（[ClassicExam.NOTICE_TEXT] 原样，别改字）—— 为什么这里查不到
+ *   3. 官方补充（通过分数、关闭时间、保存报告单）—— 比时间字号再小一档
+ */
+@Composable
+private fun ExamReminderDialog(
+    session: ClassicExamSession,
+    onDismiss: () -> Unit,
+    onQuery: () -> Unit,
+    onNeverRemind: () -> Unit,
+) {
+    val scheme = MaterialTheme.colorScheme
+    CenterDialog(
+        title = session.title,
+        onDismiss = onDismiss,
+        buttons = {
+            DialogPrimaryButton("去查询", onClick = onQuery)
+            DialogSecondaryButton("不再提醒", onClick = onNeverRemind)
+        },
+        body = {
+            Text(
+                session.timeText,
+                fontSize = 13.sp,
+                fontWeight = FontWeight.Medium,
+                color = scheme.primary,
+            )
+            Spacer(Modifier.height(10.dp))
+            Text(
+                ClassicExam.NOTICE_TEXT,
+                fontSize = 12.5.sp,
+                lineHeight = 19.sp,
+                color = scheme.onSurfaceVariant,
+            )
+            if (session.closingNote.isNotBlank()) {
+                Spacer(Modifier.height(8.dp))
+                Text(
+                    session.closingNote,
+                    fontSize = 11.5.sp,
+                    lineHeight = 17.sp,
+                    color = scheme.onSurfaceVariant.copy(alpha = 0.8f),
+                )
+            }
+        },
+    )
+}
+
+/**
+ * 考级页顶部滚动横幅（跑马灯）。
+ *
+ * 整条可点 → 打开查询页；窗口期外由调用方传 null 隐藏。
+ * 一行高度：左侧一个主色提示点 + 中间跑马灯文案 + 右侧箭头，
+ * 长文案靠 [basicMarquee] 循环滚动，不换行不挤压。
+ */
+@OptIn(ExperimentalFoundationApi::class)
+@Composable
+private fun ExamBanner(
+    session: ClassicExamSession,
+    onClick: () -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    val scheme = MaterialTheme.colorScheme
+    val shape = G3CornerShape(11.dp)
+    Row(
+        modifier
+            .clip(shape)
+            .background(scheme.primary.copy(alpha = 0.12f))
+            .border(0.6.dp, scheme.primary.copy(alpha = 0.35f), shape)
+            .clickable(onClick = onClick)
+            .padding(start = 12.dp, end = 8.dp, top = 8.dp, bottom = 8.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        Box(
+            Modifier
+                .size(6.dp)
+                .clip(CircleShape)
+                .background(scheme.primary),
+        )
+        Spacer(Modifier.width(8.dp))
+        Text(
+            session.bannerText,
+            modifier = Modifier
+                .weight(1f)
+                .basicMarquee(iterations = Int.MAX_VALUE),
+            fontSize = 12.sp,
+            fontWeight = FontWeight.Medium,
+            color = scheme.primary,
+            maxLines = 1,
+        )
+        Spacer(Modifier.width(2.dp))
+        Icon(
+            AppIcons.ChevronRight,
+            contentDescription = null,
+            tint = scheme.primary,
+            modifier = Modifier.size(16.dp),
+        )
     }
 }
 

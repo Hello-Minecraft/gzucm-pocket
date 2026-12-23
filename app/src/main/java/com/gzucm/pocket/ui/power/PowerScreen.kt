@@ -156,6 +156,21 @@ fun PowerScreen(
                     fontSize = 10.5.sp,
                     color = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.7f),
                 )
+                Spacer(Modifier.height(14.dp))
+                // 空态也给绑定指引入口（2026-12-23）：可能宿舍压根还没在小程序里绑上
+                Box(
+                    Modifier
+                        .clip(G3CornerShape(12.dp))
+                        .clickable(onClick = onOpenRebindGuide)
+                        .padding(horizontal = 16.dp, vertical = 8.dp),
+                ) {
+                    Text(
+                        "查看小程序绑定方法",
+                        fontSize = 12.5.sp,
+                        fontWeight = FontWeight.Medium,
+                        color = MaterialTheme.colorScheme.primary,
+                    )
+                }
             }
         }
         return
@@ -237,6 +252,7 @@ fun PowerScreen(
                         power = power,
                         avg7 = avg7,
                         onOpenWhy = { showWhy = true },
+                        onOpenRebindGuide = onOpenRebindGuide,
                     )
                     if (daily.size >= 3) {
                         // 趋势卡吃掉剩余高度，内部两图再按 62:38 分
@@ -311,6 +327,7 @@ fun PowerScreen(
                         power = power,
                         avg7 = avg7,
                         onOpenWhy = { showWhy = true },
+                        onOpenRebindGuide = onOpenRebindGuide,
                     )
                 }
             }
@@ -419,6 +436,7 @@ private fun BalanceCard(
     power: PowerInfo,
     avg7: Double,
     onOpenWhy: () -> Unit,
+    onOpenRebindGuide: () -> Unit = {},
 ) {
     val scheme = MaterialTheme.colorScheme
     Column(
@@ -481,36 +499,96 @@ private fun BalanceCard(
             }
         }
         Spacer(Modifier.height(10.dp))
+        /*
+         * 三种特殊态（2026-12-23）：
+         *   · 欠费（真实负数）：保留负号、用 error 色，并明确写「已欠费 X 度」
+         *   · 未知（balanceKnown = false）：显示「--」而不是伪装的 0 度
+         *   · 0 度：一律按可疑未绑定处理，也不当可信的 0 度展示
+         */
+        val known = power.balanceKnown
+        val debt = known && power.balance < 0
+        val suspiciousZero = known && power.balance == 0.0
+        val showNumber = known && !suspiciousZero
         Row(verticalAlignment = Alignment.Bottom) {
             Text(
-                formatNum(power.balance),
+                if (showNumber) formatNum(power.balance) else "--",
                 fontSize = 44.sp,
                 fontWeight = FontWeight.Medium,
                 letterSpacing = (-1.5).sp,
-                color = scheme.primary,
-            )
-            Spacer(Modifier.width(6.dp))
-            Text(
-                power.unit,
-                fontSize = 15.sp,
-                color = scheme.onSurfaceVariant,
-                modifier = Modifier.padding(bottom = 8.dp),
-            )
-        }
-        if (avg7 > 0) {
-            Spacer(Modifier.height(6.dp))
-            Text(
-                "近 7 天日均 ${Fmt.d2(avg7)} 度 · " + run {
-                    val days = power.balance / avg7
-                    when {
-                        days < 1 -> "不足 1 天，建议充值"
-                        days > 999 -> "可用很久"
-                        else -> "可用约 ${days.toInt()} 天"
-                    }
+                color = when {
+                    debt -> scheme.error
+                    !showNumber -> scheme.onSurfaceVariant
+                    else -> scheme.primary
                 },
-                style = MaterialTheme.typography.bodySmall,
-                color = scheme.onSurfaceVariant,
             )
+            if (showNumber) {
+                Spacer(Modifier.width(6.dp))
+                Text(
+                    power.unit,
+                    fontSize = 15.sp,
+                    color = scheme.onSurfaceVariant,
+                    modifier = Modifier.padding(bottom = 8.dp),
+                )
+            }
+        }
+        when {
+            debt -> {
+                Spacer(Modifier.height(6.dp))
+                Text(
+                    "已欠费 ${formatNum(-power.balance)} 度，请及时充值",
+                    style = MaterialTheme.typography.bodySmall,
+                    fontWeight = FontWeight.Medium,
+                    color = scheme.error,
+                )
+                if (avg7 > 0) {
+                    Spacer(Modifier.height(4.dp))
+                    Text(
+                        "近 7 天日均 ${Fmt.d2(avg7)} 度",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = scheme.onSurfaceVariant,
+                    )
+                }
+            }
+            !showNumber -> {
+                Spacer(Modifier.height(6.dp))
+                Text(
+                    if (!known) "暂时没查到电费余额，可能宿舍还没在微信小程序里绑定"
+                    else "余额显示为 0 度，可能宿舍还没绑定；若刚用完电可忽略",
+                    fontSize = 11.5.sp,
+                    lineHeight = 17.sp,
+                    color = scheme.onSurfaceVariant,
+                )
+                Spacer(Modifier.height(4.dp))
+                Row(
+                    Modifier
+                        .clip(G3CornerShape(8.dp))
+                        .clickable { onOpenRebindGuide() }
+                        .padding(horizontal = 2.dp, vertical = 4.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Text(
+                        "查看绑定方法",
+                        fontSize = 12.sp,
+                        fontWeight = FontWeight.Medium,
+                        color = scheme.primary,
+                    )
+                }
+            }
+            avg7 > 0 -> {
+                Spacer(Modifier.height(6.dp))
+                Text(
+                    "近 7 天日均 ${Fmt.d2(avg7)} 度 · " + run {
+                        val days = power.balance / avg7
+                        when {
+                            days < 1 -> "不足 1 天，建议充值"
+                            days > 999 -> "可用很久"
+                            else -> "可用约 ${days.toInt()} 天"
+                        }
+                    },
+                    style = MaterialTheme.typography.bodySmall,
+                    color = scheme.onSurfaceVariant,
+                )
+            }
         }
     }
 }

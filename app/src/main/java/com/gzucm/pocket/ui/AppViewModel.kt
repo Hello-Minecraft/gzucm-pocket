@@ -22,6 +22,10 @@ import com.gzucm.pocket.core.ClassReminder
 import com.gzucm.pocket.core.ClassSubscription
 import com.gzucm.pocket.core.ClassSyncApi
 import com.gzucm.pocket.core.ClassSyncStore
+import com.gzucm.pocket.core.NoticeApi
+import com.gzucm.pocket.core.NoticeCenter
+import com.gzucm.pocket.core.NoticeConfig
+import com.gzucm.pocket.core.NoticeItem
 import com.gzucm.pocket.core.CourseGrade
 import com.gzucm.pocket.core.CourseSession
 import com.gzucm.pocket.core.EXAM_COLOR_INDEX
@@ -54,6 +58,8 @@ import com.gzucm.pocket.core.withSub
 import com.gzucm.pocket.data.Ecard
 import com.gzucm.pocket.data.Jw
 import com.gzucm.pocket.data.Yjs
+import com.gzucm.pocket.ui.power.PowerBindPrompt
+import com.gzucm.pocket.ui.power.PowerBindReason
 import com.gzucm.pocket.ui.schedule.ClassPlanBarState
 import com.gzucm.pocket.ui.schedule.ClaimablePlan
 import com.gzucm.pocket.widget.WidgetSnapshot
@@ -165,6 +171,17 @@ data class UiState(
     /** 电费读取失败的具体原因，为空表示没出错 */
     val powerError: String? = null,
     /**
+     * 「同步结束后提示去小程序绑定宿舍」的触发序号（2026-12-23 定稿）。
+     *
+     * 只在**真正得到一次同步结果**时递增：没查到 / 解析未知 / 失败 → UNKNOWN，
+     * 查到但余额是 0.0 度 → ZERO。用户手动关掉同步窗没出结果不算。
+     * 递增序号而不是布尔值：同一轮对话/页面里连续两次都查到 0 度时，
+     * 布尔值没有变化，StateFlow/Compose 不会重新触发；seq 每次都变。
+     * UI 侧按 seq 判断「这是新的一条」，对话框关掉即止，不会因重组再弹。
+     */
+    val powerBindPromptSeq: Int = 0,
+    val powerBindPromptReason: PowerBindReason = PowerBindReason.UNKNOWN,
+    /**
      * 有没有一卡通会话。
      *
      * 必须放在 state 里而不是只读 `Net.cookies`：Cookie 是普通对象，
@@ -219,18 +236,23 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
      * 电费「待刷新」标记。
      *
      * 以前这里挂的是隐藏 WebView 静默同步，但那条路一直不可靠：
-     * 页面被判为不可见后 JS 定时器被节流，分页跑不完，明细常常拿不到。
-     * 现在只打标记 —— 用户进电费页时弹窗同步一次（能看见进度，也真的能成功）。
+     * 页面被判为不可见后 JS 定时器被节流，分页跑不完，明细常常拿不到，于是只打标记。
+     * 登录 / 手动同步时会置 true，同步成功或失败后清掉。
+     *
+     * 注意：进电费页是否自动弹同步窗**不再看它** —— 2026-12-23 致辉定稿
+     * 「今日同步成功过就不同步」，判定在 PowerAlert.shouldAutoSyncOnEnter
+     * （只看成功时间是否今天 + 失败冷却）。保留标记供其它「数据脏」场景使用。
      */
     var powerDirty by mutableStateOf(false)
         private set
 
     /**
-     * 电费同步失败后调用：把「待刷新」标记清掉，让 10 分钟冷却生效。
+     * 电费同步失败后调用：把「待刷新」标记清掉。
      *
-     * 原来失败分支只记了尝试时间，powerDirty 还是 true；进电费页的判定是
-     * `powerDirty || needsAutoSync(...)`，冷却被短路 —— 结果每次切到电费页都重新弹窗。
-     * 用户手动点「同步」会重新打标记，不影响主动刷新。
+     * 现在进电费页的自动弹窗只看「今天是否已成功同步过 + 失败冷却」
+     * （见 PowerAlert.shouldAutoSyncOnEnter），powerDirty 不再参与判定，
+     * 但它仍是「数据脏」的语义标记，失败时清掉，避免残留的 true 被将来的调用方
+     * 当成待刷新而绕过冷却。用户手动点「同步」会重新打标记，不影响主动刷新。
      */
     fun onPowerSyncFailed() {
         powerDirty = false
@@ -501,6 +523,96 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
     private val classSyncStore = ClassSyncStore(getApplication())
     private val classSyncApi = ClassSyncApi()
 
+    // ── 云端通知 + 经典等级考期次（2026-12-23 加，见 core/NoticeCenter.kt） ──
+    //
+    // 每天最多拉一次：单独调 /notice（NoticeApi），或在班级日程 index 响应里便车
+    // 带回（ClassSyncApi.index 固定带 withNotice: true）。两种成功都落同一份缓存并写
+    // noticeFetchedAt，门控在 NoticeCenter.shouldFetchNotice 里（纯函数，有单测）。
+
+    private val noticeApi = NoticeApi()
+
+    /** 当前生效的云端配置。默认空 = 只用本地内置考级兜底；启动先恢复缓存，后台刷新后更新 */
+    var noticeConfig by mutableStateOf(NoticeConfig.Empty)
+        private set
+
+    /**
+     * 同一次 App 运行期内已关闭的 notice key（`id:revision`）：点遮罩 / 返回 /
+     * 点了某个动作都算「本次关掉」，本次运行不再弹，但不写持久化 —— 重启后
+     * 没点过「不再提醒」的还会再弹一次。
+     */
+    private val noticeClosedThisRun = HashSet<String>()
+
+    /** 通知 UI 状态（关掉 / 点了不再提醒）变化时 +1，让 Compose 重新挑当前该弹哪条 */
+    var noticeUiTick by mutableIntStateOf(0)
+        private set
+
+    private var noticeFetchInFlight = false
+    private var noticeJoinJob: kotlinx.coroutines.Job? = null
+    private var classSyncJob: kotlinx.coroutines.Job? = null
+
+    /** 本次运行内已关掉的 key 快照（RootScreen 挑 dialog 时传给 pickDialog） */
+    fun hiddenNoticeKeys(): Set<String> = noticeClosedThisRun
+
+    /** 只关本次：本次运行不再弹，不写任何持久化 */
+    fun closeNoticeForNow(item: NoticeItem) {
+        if (noticeClosedThisRun.add(item.key)) noticeUiTick++
+    }
+
+    /** 永久不再提醒：写 `id:revision` 进 prefs；同 id 的 revision 变了会重新提醒 */
+    fun dismissNoticeForever(item: NoticeItem) {
+        store.dismissNotice(item.id, item.revision)
+        if (noticeClosedThisRun.add(item.key)) noticeUiTick++
+    }
+
+    /**
+     * 该单独拉通知就拉一次。**每天最多成功一次**（单独拉 / 便车都算）。
+     *
+     * 如果班级日程同步正在飞，先等它结束再判：它会带 withNotice 便车，
+     * 便车成功的话 fetchedAt 已经是今天，这里就不会再发请求（省一次云函数调用）。
+     */
+    fun refreshNoticeIfDue() {
+        if (!noticeApi.enabled) return
+        val job = classSyncJob
+        if (job != null && job.isActive) {
+            if (noticeJoinJob?.isActive == true) return
+            noticeJoinJob = viewModelScope.launch {
+                job.join()
+                refreshNoticeIfDueNow()
+            }
+            return
+        }
+        refreshNoticeIfDueNow()
+    }
+
+    private fun refreshNoticeIfDueNow() {
+        if (!noticeApi.enabled || noticeFetchInFlight) return
+        val now = System.currentTimeMillis()
+        if (!NoticeCenter.shouldFetchNotice(store.noticeFetchedAt, store.noticeAttemptAt, now)) return
+        noticeFetchInFlight = true
+        viewModelScope.launch {
+            try {
+                when (val r = noticeApi.fetch()) {
+                    // 成功：落库 + fetchedAt = 现在（当天不再拉）
+                    is NoticeApi.Result.Ok -> applyNoticeConfig(r.value, System.currentTimeMillis())
+                    // 失败：只记 attemptAt 用于 10 分钟冷却，fetchedAt 不动（冷却过了还能重试）
+                    is NoticeApi.Result.Failed ->
+                        NoticeCenter.recordFetchFailure(store, System.currentTimeMillis())
+                }
+            } finally {
+                noticeFetchInFlight = false
+            }
+        }
+    }
+
+    /**
+     * 解析并落库一份成功拿到的 config 原文（单独拉 / 便车共用）。
+     * 解析失败悄悄忽略：旧缓存和 fetchedAt 都不动，等下次再试。
+     */
+    private fun applyNoticeConfig(rawConfigJson: String, now: Long) {
+        val cfg = NoticeCenter.storeFetchedConfig(store, rawConfigJson, now) ?: return
+        noticeConfig = cfg
+    }
+
     /** 首页「待办与日程」卡顶部那一行 + 待弹的窗。null = 功能不可用 */
     var classPlanHint by mutableStateOf<ClassPlanHint?>(null)
         private set
@@ -604,16 +716,23 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
             return
         }
 
-        viewModelScope.launch {
+        classSyncJob = viewModelScope.launch {
             when (val r = classSyncApi.index(card.classKey)) {
                 is ClassSyncApi.Result.Ok -> {
-                    classSyncStore.saveIndex(r.value)
-                    classSyncStore.updateState { it.syncedAt(System.currentTimeMillis()) }
-                    decideClassPlanPrompt(r.value)
+                    val now = System.currentTimeMillis()
+                    val index = r.value.index
+                    classSyncStore.saveIndex(index)
+                    classSyncStore.updateState { it.syncedAt(now) }
+                    // 便车：响应里带了通知配置就顺手落库（fetchedAt 记为现在，当天不再单独拉 /notice）
+                    r.value.noticeJson?.let { applyNoticeConfig(it, now) }
+                    decideClassPlanPrompt(index)
                 }
                 // 失败一律静默：班级日程不是主功能，断网时不该弹个红字骂人
                 is ClassSyncApi.Result.Failed -> rebuildClassPlanHint()
             }
+            // 便车没带回（服务端没更新 / 读通知失败 / index 失败）时补一次单独的 /notice；
+            // 便车成功过的话 fetchedAt 已是今天，shouldFetchNotice 会直接挡掉，不发请求
+            refreshNoticeIfDueNow()
         }
     }
 
@@ -727,8 +846,11 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         viewModelScope.launch {
             when (val r = classSyncApi.index(card.classKey)) {
                 is ClassSyncApi.Result.Ok -> {
-                    classSyncStore.saveIndex(r.value)
-                    val plan = r.value.plans.firstOrNull { it.id == planId }
+                    val now = System.currentTimeMillis()
+                    classSyncStore.saveIndex(r.value.index)
+                    // 顺手接住便车带回的通知配置（有就落库，没有不影响）
+                    r.value.noticeJson?.let { applyNoticeConfig(it, now) }
+                    val plan = r.value.index.plans.firstOrNull { it.id == planId }
                     if (plan != null && plan.key.trim() == key) {
                         classPlanHint = null
                         openClassPlanDetail(planId)
@@ -1509,6 +1631,14 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         syncClassPlan()
 
         /*
+         * 通知与考级期次：先用缓存（离线也能弹 / 生效），再按每日门控后台刷新。
+         * 必须排在 syncClassPlan() 之后：refreshNoticeIfDue 会等它在飞的 index 结束
+         * （index 带 withNotice 便车），便车成功就不会再单独调 /notice。
+         */
+        noticeConfig = NoticeCenter.loadCachedConfig(store)
+        refreshNoticeIfDue()
+
+        /*
          * 学籍：启动时顺手补一次。
          *
          * 只在「还没拉到」时真请求，所以正常情况下开机就是空跑一跳 ——
@@ -1642,6 +1772,8 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
              */
             if (state.sessions.isEmpty() || resumeSync) syncQuietly()
         }
+        // 通知：每日门控 + 在飞等待（便车优先），重复调不产生额外请求
+        refreshNoticeIfDue()
     }
 
     fun onLoggedIn(jwCookies: Map<String, String>, ecardCookies: Map<String, String>) {
@@ -1667,6 +1799,8 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         if (!state.syncing && (state.sessions.isEmpty() || resumeSync)) syncQuietly()
         // 电费：登录后打个待刷新标记，用户进电费页时弹窗同步一次
         if (ecardCookies.isNotEmpty()) powerDirty = true
+        // 通知：启动时停在登录页的情况，登录后才真正有机会拉；每日门控挡住重复
+        refreshNoticeIfDue()
     }
 
     /**
@@ -1698,6 +1832,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         reloginNotice = null
         checkUpdateSilently()
         if (!state.syncing) syncQuietly()
+        refreshNoticeIfDue()
     }
 
     /**
@@ -2428,13 +2563,15 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         }
         r.onSuccess { (info, daily) ->
             /**
-             * 后台接口（OkHttp）拿不到一卡通会话时会解析出 0。
+             * 后台接口（OkHttp）拿到的「假 0」一律丢弃，不管之前有没有数据：
+             *   · 没解析到数字（balanceKnown = false）→ 解析不到，不是 0 度
+             *   · 解析出来正好是 0.0 → 多半是没绑定宿舍 / 会话不完整
+             * 真正的 0 度由 WebView 那条路（applyEcardSync）写入并会弹绑定提示。
              *
-             * 这个 0 **一律丢弃**，不管之前有没有数据 —— 因为真正的 0 度
-             * 由 WebView 那条路（applyEcardSync）写入，那边不做这个保护。
-             * 之前只拦「有旧数据时」的 0，新用户第一次进就会看到假 0 度。
+             * 注意：**欠费负数不再被当成假数据丢弃**（2026-12-23 修复），
+             * 以前 `<= 0` 会把真实负余额直接吞掉。
              */
-            val fakeZero = info.balance <= 0.0
+            val fakeZero = !info.balanceKnown || info.balance == 0.0
             if (fakeZero) {
                 state = state.copy(powerLoading = false, powerError = null)
             } else {
@@ -2459,25 +2596,36 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
     /** WebView 通道拿到的数据，直接落库 */
     fun applyEcardSync(info: PowerInfo, daily: List<PowerDaily>) {
         /*
-         * 余额是「未知」（-1）时，只更新房间，不动余额。
+         * 余额「未知」时，只更新房间，不动余额。
          *
          * 场景（致辉 2026-11-01 遇到的）：他在小程序里把房间从 2栋409
          * 换绑成 6栋211，但 App 里余额读不到 → 之前整条数据被丢弃 →
          * 卡片一直显示**换绑前的旧房间号**，看着像 App 坏了。
          *
          * 现在房间和余额解耦：读到房间就先更新房间，余额保持原值。
+         *
+         * 2026-12-23：未知改由 balanceKnown = false 显式标记，**不再看符号**——
+         * 真实欠费也是负数（-2.50 度），以前被 `balance < 0` 误判成未知丢掉。
          */
-        if (info.balance < 0) {
+        if (!info.balanceKnown) {
             val old = state.power
+            // 旧数据也没有有效余额时保持「未知」，别退回成看起来可信的 0 度
+            val merged = info.copy(
+                balance = old?.balance ?: 0.0,
+                balanceKnown = old?.balanceKnown ?: false,
+            )
             state = state.copy(
-                power = info.copy(balance = old?.balance ?: 0.0),
+                power = merged,
                 powerLoading = false,
                 ecardLoggedIn = true,
+                // 没拿到有效余额：关掉同步窗后提示去小程序绑定
+                powerBindPromptSeq = state.powerBindPromptSeq + 1,
+                powerBindPromptReason = PowerBindReason.UNKNOWN,
             )
             old?.let { o ->
                 store.cachedPower = Net.json.encodeToString(
                     PowerInfo.serializer(),
-                    info.copy(balance = o.balance),
+                    info.copy(balance = o.balance, balanceKnown = o.balanceKnown),
                 )
             }
             return
@@ -2487,6 +2635,8 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         // 空的时候保留原有明细，别把缓存里的历史数据清掉。
         val finalDaily = if (daily.isEmpty()) state.powerDaily else daily
         powerDirty = false
+        // 真实负数照常保存；只有 0.0 需要提示「可能未绑定」
+        val bindReason = PowerBindPrompt.reasonFor(info)
         state = state.copy(
             power = info,
             powerDaily = finalDaily,
@@ -2494,6 +2644,8 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
             powerError = null,
             // 能拿到数据就说明会话有效
             ecardLoggedIn = true,
+            powerBindPromptSeq = if (bindReason != null) state.powerBindPromptSeq + 1 else state.powerBindPromptSeq,
+            powerBindPromptReason = bindReason ?: state.powerBindPromptReason,
         )
         store.cachedPower = Net.json.encodeToString(PowerInfo.serializer(), info)
         if (finalDaily.isNotEmpty()) {
@@ -2517,6 +2669,17 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
     /** WebView 通道失败时也要把原因显示出来 */
     fun showPowerError(msg: String) {
         state = state.copy(powerLoading = false, powerError = msg)
+    }
+
+    /**
+     * 同步通道彻底失败（没回调出 PowerInfo）时，由调用方显式打一次绑定提示信号。
+     * 用户手动关掉同步窗不走这里 —— 只有真正得到一次失败结果才提示。
+     */
+    fun promptPowerBind(reason: PowerBindReason = PowerBindReason.UNKNOWN) {
+        state = state.copy(
+            powerBindPromptSeq = state.powerBindPromptSeq + 1,
+            powerBindPromptReason = reason,
+        )
     }
 
     // ── 周切换 ──────────────────────────────────────────────────────────

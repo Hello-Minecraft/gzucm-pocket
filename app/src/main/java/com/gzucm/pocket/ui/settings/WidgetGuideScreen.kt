@@ -651,6 +651,8 @@ private fun PreviewTimeline(
     // 预览按小米 14 实测的 267dp 画，所以这里算到 7 行；桌面上格子更小时部件自己
     // 会算到 4 行 —— 两边同一个算式
     val data = WidgetRender.todayCourses(snapshot, now, WidgetRender.timelineRowsFor(h.toInt()))
+    // 和 TimelineWidget 同口径：展示未来某天时表头跟着那天走，预览和桌面不会对不上
+    val header = WidgetRender.header(snapshot, data.shownDay ?: now.toLocalDate())
     val palette = widgetPalette()
 
     WidgetSurface(w, h) {
@@ -660,7 +662,7 @@ private fun PreviewTimeline(
                 .padding(10.dp),
         ) {
             Text(
-                WidgetRender.header(snapshot, now.toLocalDate()),
+                header,
                 fontSize = 10.sp,
                 color = palette.textDim,
                 maxLines = 1,

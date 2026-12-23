@@ -6,6 +6,7 @@ HTTP 触发器，**零第三方依赖**（`urllib` + 手写 OSS V1 签名，不�
 ```
 classplan/v1/{classHash}/_index.json      全班清单摘要（可丢弃缓存）
 classplan/v1/{classHash}/{planId}.json    一份清单正文（原样，服务端不改写）
+notice/v1/config.json                     通用通知 + 经典等级考期次配置（2026-12-23 加，见第 6 节）
 ```
 
 ---
@@ -49,10 +50,15 @@ ListObjects / HeadObject`，不要给其它云资源权限。
 代码只有 `index.py` 一个文件，直接在控制台「在线编辑」粘贴即可；用 `zip` 上传就
 把 `index.py` 放在 zip 根目录。
 
-> **已经打好的包（2026-11-22 02:53）**：`oss://gzucm-pocket/deploy/classplan.zip`
-> （12058 字节）。控制台建函数时选「通过 OSS 上传」可以直接指这个路径，
-> 省得在本地找文件 —— 前提是给 FC 授予读该桶的权限（选 OSS 上传时会引导建角色）。
-> 本地也有一份 `serverless/classplan/index.py`，改完代码要重新打包上传。
+> **已经打好的包（2026-12-23，含 `/notice` 路由与 `withNotice` 便车）**：
+> 桌面 `vibecoding/广中医口袋/classplan-云函数代码.zip`（14898 字节，只含根目录
+> `index.py`），以及 `oss://gzucm-pocket/deploy/classplan.zip`（需重新上传替换）。控制台建函数时选「通过 OSS 上传」
+> 可以直接指这个路径，省得在本地找文件 —— 前提是给 FC 授予读该桶的权限
+> （选 OSS 上传时会引导建角色）。本地也有一份 `serverless/classplan/index.py`，
+> 改完代码要重新打包上传。
+>
+> ⚠️ 更新函数代码**只**需要重新上传 `index.py`（zip 或在线编辑粘贴）。
+> 新增的 `/classplan/notice` 路由和 `withNotice` 便车不需要新环境变量、不需要改触发器配置。
 
 `handler` 同时兼容两种函数类型：
 
@@ -177,3 +183,157 @@ curl -s -X POST "<URL>/classplan/delete" -H "Content-Type: application/json" \
 - **鉴权模型**：`uploader` / `class` 都是客户端上报的，服务端验不了真伪。
   这是「可追溯 + 有配额」，不是身份认证。详见契约第 3 节。
 - **不要给 `classplan/` 前缀开公共读**：桶保持「阻止公共访问」，读写全走本函数。
+
+---
+
+## 6. 通知下发 `/classplan/notice`（2026-12-23 加）
+
+同一个 `classplan` 函数新增的一条路由：把「通用通知（弹窗 / 横幅）+ 经典等级考期次」
+整份配置从 OSS 下发给 App，不用发版就能改文案、换期次。**和班级日程共用
+`X-App-Token`、限流、错误码规范**，不新增环境变量，也不动 `qweather-proxy`。
+
+### 6.1 路由与响应
+
+| 项 | 值 |
+|---|---|
+| 路径 | `/classplan/notice`（`GET` / `POST` 都行，和现有路由一样按 `endswith` 匹配，带前缀 `/api` 也认） |
+| 鉴权 | `X-App-Token`，不对 → `403 bad_token` |
+| 限流 | 和其余路由共用 `rate_ok`（单实例每分钟 `RATE_LIMIT_PER_MIN`） |
+| 数据源 | OSS 对象 `notice/v1/config.json`（见 6.3） |
+
+响应：
+
+```jsonc
+// 200：正常 / 对象不存在 / 空文件（后两种返回「空配置」，不是错误）
+{"ok": true, "config": { "schema": 1, "revision": 12, "notices": [ ... ], "exams": [ ... ] }}
+
+// 200 空配置（对象还没上传 / 是空文件）
+{"ok": true, "config": {"schema": 1, "revision": 0, "notices": [], "exams": []}}
+
+// 502：OSS 不通 / 对象超过 256KB / 不是合法 JSON / 根不是对象
+{"ok": false, "error": "server_error", "message": "通知配置暂时读不到，请稍后重试"}
+```
+
+> **为什么读失败不返回空配置**：客户端会把一次成功的配置缓存一整天。要是
+> OSS 抖一下就把「空配置」当成成功落库，真正的通知和考级期次会被冲掉一整天。
+> 所以「对象不存在 / 空文件」= 空配置（ok），「读不到 / 坏了」= 502（客户端不缓存、下次再试）。
+
+服务端只做**结构**上的轻量校验：根必须是对象；`notices` / `exams` 必须是数组，
+数组里的非对象条目直接丢掉；各最多保留 50 条；超过 256KB 拒收；
+`schema` / `revision` 非整数时回落到 `1` / `0`；其余字段（含未知字段）原样保留。
+**条目内部的字段校验（时间窗、`placement`、action 白名单、版本 / 学段）在客户端做** ——
+那边有单测，也能随 App 版本收紧，老客户端遇到不认识的写法会自己忽略。
+
+### 6.2 配置 Schema
+
+完整示例见同目录 [`notice.example.json`](notice.example.json)。字段说明：
+
+```jsonc
+{
+  "schema": 1,                    // 配置版本，客户端当前只认 1（缺省按 1）
+  "revision": 12,                 // 配置修订号，给人看的；缺省 0
+  "notices": [                    // 通用通知，缺省 []
+    {
+      "id": "winter-checkin-2027", // 必填。只允许字母、数字、. _ -，最长 64
+      "revision": 1,              // 必填。同 id 改了内容就把 revision +1，用户才会重新被提醒
+      "title": "标题（单行，弹窗用）", // title / body 至少一项非空
+      "body": "正文纯文本（可含换行）",
+      "placement": "dialog",      // 只允许 "dialog"（居中弹窗）/ "banner"（今日页顶部滚动横幅）；其它值整条忽略
+      "severity": "info",         // "info"（默认）/ "warn"（仅影响配色）
+      "startAt": "2026-12-30T09:00:00+08:00",  // 生效起（含）。带时区偏移的 ISO-8601 或 epoch 毫秒
+      "endAt": "2027-01-05T21:00:00+08:00",    // 失效止（不含）。必须晚于 startAt，否则整条忽略
+      "priority": 50,             // 同时多条时取最大；缺省 0；同 priority 按 id 升序
+      "dismissible": true,        // 缺省 true。false 时忽略配置里的 DISMISS 动作（不能「不再提醒」）
+      "minVersionCode": 0,        // 0 / 缺省 = 不限；按 App 的 VERSION_CODE 比
+      "maxVersionCode": 0,
+      "audience": { "campus": ["UNDERGRAD", "GRADUATE"] }, // 缺省 / 空 / 全是认不出的值 = 不限学段
+      "actions": [                // 缺省 []。不合规的 action 整条丢弃
+        { "label": "去查看", "type": "OPEN_PAGE", "target": "grades" },
+        { "label": "不再提醒", "type": "DISMISS" }
+      ]
+    }
+  ],
+  "exams": [                      // 经典等级考期次，缺省 []。与 App 内置列表合并（同 id 远端覆盖本地，新 id 追加）
+    {
+      "id": "2026H2",             // 必填
+      "periodName": "2026年下半年", // 必填
+      "opensAt": "2026-12-22T16:00:00+08:00",  // 必填，含
+      "closesAt": "2027-01-04T10:00:00+08:00", // 必填，不含；必须晚于 opensAt
+      "queryUrl": "https://zyjdbm.oumakspt.com:9200/examfrontM1/score/initializeCX.htm",
+                                  // 必填，且必须是 http/https + 白名单域名
+      "queryWindowText": "12月22日 16:00 — 1月4日 10:00", // 可缺省，缺省按时间自动拼
+      "closingNote": "通过分数 ≥60 分。……", // 可缺省
+      "desktopMode": true         // 缺省 true
+    }
+  ]
+}
+```
+
+**`actions[].type` 白名单**（不认识的 type 整条丢弃）：
+
+| type | target | 行为 |
+|---|---|---|
+| `OPEN_URL` | 完整 URL | `http/https`，且 host 必须在白名单：`gzucm.edu.cn` 及其子域、`tcmtest.org.cn` 及其子域、`oumakspt.com` 及其子域（与内置浏览器同一套 `isAllowedServiceHost`）。不合规整条丢弃 |
+| `OPEN_PAGE` | `grades` / `level` / `power` / `today` | 跳 App 内对应页面（`level` = 工作台 → 成绩页的考级 Tab）。其它值整条丢弃 |
+| `DISMISS` | 忽略 | 「不再提醒」：记下 `id:revision`，同一条不再弹；`revision` 变了会重新提醒 |
+
+**展示口径**（客户端）：`dialog` 同一时刻只弹优先级最高的一条，`banner` 同理只显示一条；
+`dialog` 点遮罩 / 返回只关本次（同一次运行内不再弹，重启还会弹），点 `DISMISS` 才永久记下；
+考级提醒（成绩页弹窗 + 考级 Tab 横幅）仍走 `ClassicExam` 自己的逻辑，和通用通知互不影响。
+
+### 6.3 如何发布（改通知不用发版）
+
+1. 本地改好一份 JSON（可从 `notice.example.json` 复制），用 JSON 校验工具确认合法。
+2. OSS 控制台 → Bucket `gzucm-pocket` → 文件列表 → `notice/v1/`（没有就新建目录）
+   → 上传 `config.json`，**覆盖**已有对象。`Content-Type` 选 `application/json` 即可
+   （带不带 utf-8 BOM 都能读）。
+3. 建议每改一次把顶层 `revision` +1；某一条通知改了文字就把该条的 `revision` +1，
+   用户才会再次看到弹窗。只是撤下通知：把对应条目从 `notices` 里删掉、顶层 `revision` +1 再覆盖。
+4. 验证：用 6.5 的 curl 看返回；App 端每天最多拉一次（或在班级日程同步时便车带回），
+   当天已经拉过的话要等第二天（或清 App 数据）才会看到新配置。
+
+> 桶保持「阻止公共访问」，`notice/` 前缀**不要**开公共读 —— 只通过本函数下发。
+> `notice/v1/config.json` 里只放要公开展示的文案，别写任何密钥或内部信息。
+
+### 6.4 便车：`POST /classplan/index` 带 `withNotice`
+
+云函数按调用次数计费，所以 App 在例行同步班级日程（`/classplan/index`）时
+**同一次请求**就把通知配置捎回来，当天已经同步过班级日程就不必再单独调 `/notice`。
+
+```bash
+# 请求体（或 query：`?class=...&withNotice=1`）加一个 withNotice
+{"class": "一院23中医(铁涛)5", "withNotice": true}
+
+# 响应顶层多一个 notice 字段（就是 /notice 里的那个 config 对象）
+{"ok": true, "updatedAt": 0, "plans": [], "notice": {"schema": 1, "revision": 1, "notices": [], "exams": []}}
+```
+
+- `withNotice` 认 `true` / `1` / `"1"` / `"true"`（大小写不敏感）；不带或为假时**完全不读 OSS**，响应和以前一字不差。
+- 便车读通知失败（对象坏了 / OSS 不通 / 抛异常）时**只是省略 `notice` 字段**，
+  主业务响应照常 200 —— 便车只能是顺路，不能拖累班级日程。
+- 客户端拿到 `notice` 后与单独调 `/notice` 一样落库，并把「最近成功拉取时间」记为当前，
+  当天就不再单独拉 `/notice`。`plan/get`、`publish`、`delete` 不带这个参数。
+
+### 6.5 自检 curl
+
+```bash
+# ① 正常（对象不存在也应返回 200 + 空配置）
+curl -s "<URL>/classplan/notice" -H "X-App-Token: <TOKEN>"
+# {"ok":true,"config":{"schema":1,"revision":0,"notices":[],"exams":[]}}
+
+# ② token 不对 → 403
+curl -s "<URL>/classplan/notice" -H "X-App-Token: wrong"
+# {"ok":false,"error":"bad_token","message":"APP_TOKEN 不对"}
+
+# ③ 便车：响应里应多出 notice，plans / updatedAt 照旧
+curl -s -X POST "<URL>/classplan/index" \
+  -H "Content-Type: application/json" -H "X-App-Token: <TOKEN>" \
+  -d '{"class":"测试班-未发布过","withNotice":true}'
+# {"ok":true,"updatedAt":0,"plans":[],"notice":{...}}
+
+# ④ 不带 withNotice：没有 notice 字段
+curl -s -X POST "<URL>/classplan/index" \
+  -H "Content-Type: application/json" -H "X-App-Token: <TOKEN>" \
+  -d '{"class":"测试班-未发布过"}'
+# {"ok":true,"updatedAt":0,"plans":[]}
+```

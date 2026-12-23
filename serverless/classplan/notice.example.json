@@ -1,0 +1,51 @@
+{
+  "schema": 1,
+  "revision": 1,
+  "notices": [
+    {
+      "id": "winter-checkin-2027",
+      "revision": 1,
+      "title": "寒假离校登记已开放",
+      "body": "2027 年寒假离校登记已开放，请于 1 月 10 日前在「办事大厅」完成登记。\n如行程有变，可随时修改后重新提交。",
+      "placement": "dialog",
+      "severity": "info",
+      "startAt": "2026-12-30T09:00:00+08:00",
+      "endAt": "2027-01-05T21:00:00+08:00",
+      "priority": 50,
+      "dismissible": true,
+      "minVersionCode": 0,
+      "maxVersionCode": 0,
+      "audience": { "campus": ["UNDERGRAD", "GRADUATE"] },
+      "actions": [
+        { "label": "去查看", "type": "OPEN_PAGE", "target": "grades" },
+        { "label": "不再提醒", "type": "DISMISS" }
+      ]
+    },
+    {
+      "id": "lib-closed-notice-2027",
+      "revision": 1,
+      "title": "图书馆期末开放时间调整",
+      "body": "1 月 1 日—1 月 3 日大学城馆 8:30—17:00，其余时间照常 8:00—22:30。",
+      "placement": "banner",
+      "severity": "info",
+      "startAt": "2026-12-28T00:00:00+08:00",
+      "endAt": "2027-01-04T00:00:00+08:00",
+      "priority": 10,
+      "actions": [
+        { "label": "查看详情", "type": "OPEN_URL", "target": "https://www.gzucm.edu.cn/" }
+      ]
+    }
+  ],
+  "exams": [
+    {
+      "id": "2026H2",
+      "periodName": "2026年下半年",
+      "opensAt": "2026-12-22T16:00:00+08:00",
+      "closesAt": "2027-01-04T10:00:00+08:00",
+      "queryUrl": "https://zyjdbm.oumakspt.com:9200/examfrontM1/score/initializeCX.htm",
+      "queryWindowText": "12月22日 16:00 — 1月4日 10:00",
+      "closingNote": "通过分数 ≥60 分。系统于 1月4日 10:00 准时关闭，请及时下载保存成绩报告单。",
+      "desktopMode": true
+    }
+  ]
+}

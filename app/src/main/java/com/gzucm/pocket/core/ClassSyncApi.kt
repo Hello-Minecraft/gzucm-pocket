@@ -23,6 +23,18 @@ import java.net.SocketTimeoutException
 import java.util.concurrent.TimeUnit
 
 /**
+ * `POST /classplan/index` 的返回：本班清单摘要 + 便车带回的通知配置。
+ *
+ * @property noticeJson 请求带了 `withNotice: true` 且服务端成功读到通知配置时，
+ *   这里是 config 对象的原始 JSON 文本（交给 `NoticeCenter.storeFetchedConfig`）；
+ *   服务端没更新 / 读失败 / 不带该字段时为 null —— **绝不能**因为便车失败让 index 失败
+ */
+data class ClassIndexResponse(
+    val index: ClassPlanIndex,
+    val noticeJson: String? = null,
+)
+
+/**
  * 班级日程云端的 HTTP 客户端（契约 §2）。
  *
  * ## 和天气是两个函数、同一个 token
@@ -92,9 +104,18 @@ class ClassSyncApi(
 
     // ── 四个接口 ──────────────────────────────────────────────────
 
-    /** `POST /classplan/index`：本班清单摘要。拿不到就当「没有清单」，不弹窗 */
-    suspend fun index(className: String): Result<ClassPlanIndex> = withContext(Dispatchers.IO) {
-        val body = buildJsonObject { put("class", className) }
+    /**
+     * `POST /classplan/index`：本班清单摘要。拿不到就当「没有清单」，不弹窗。
+     *
+     * 2026-12-23 起请求体固定带 `"withNotice": true`：服务端读通知配置是顺路的事，
+     * 响应顶层可能多一个 `notice` 对象（便车）。有就原样带回去，没有就是 null ——
+     * 便车失败不影响主业务（服务端保证省略该字段，这里解析失败也只会得到 null）。
+     */
+    suspend fun index(className: String): Result<ClassIndexResponse> = withContext(Dispatchers.IO) {
+        val body = buildJsonObject {
+            put("class", className)
+            put("withNotice", true)
+        }
         when (val r = postJson("/classplan/index", body)) {
             is Result.Failed -> r
             is Result.Ok -> {
@@ -109,11 +130,15 @@ class ClassSyncApi(
                         Net.json.decodeFromString(ListSerializer(ClassPlanBrief.serializer()), el.toString())
                     }.getOrNull()
                 } ?: emptyList()
+                val noticeJson = (obj["notice"] as? JsonObject)?.toString()
                 Result.Ok(
-                    ClassPlanIndex(
-                        v = obj["v"]?.jsonPrimitive?.intOrNull ?: 1,
-                        updatedAt = obj["updatedAt"]?.jsonPrimitive?.longOrNull ?: 0L,
-                        plans = plans,
+                    ClassIndexResponse(
+                        index = ClassPlanIndex(
+                            v = obj["v"]?.jsonPrimitive?.intOrNull ?: 1,
+                            updatedAt = obj["updatedAt"]?.jsonPrimitive?.longOrNull ?: 0L,
+                            plans = plans,
+                        ),
+                        noticeJson = noticeJson,
                     ),
                 )
             }

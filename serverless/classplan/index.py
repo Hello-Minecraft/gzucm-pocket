@@ -89,6 +89,18 @@ QUOTA_CLASS = 8             # 契约 2.3 #6
 # 这不是防同学（有 APP_TOKEN 和限流兜着），是防一次手滑把桶写爆。
 MAX_BODY_BYTES = 256 * 1024
 
+# ── 通知下发（2026-12-23 加，复用本函数） ──────────────────────────
+#
+# 通用通知（弹窗 / 横幅）+ 经典等级考期次，整份配置是一个 OSS 对象，
+# 由维护者在 OSS 控制台覆盖上传。读取时只做**结构**上的轻量校验
+# （根是对象、notices/exams 是数组、条目是对象、大小与条数上限），
+# 条目内部字段（时间窗口、placement、action 白名单）由客户端过滤 ——
+# 服务端在这里多拦一层，只为了别把 10MB 的东西或坏 JSON 原样吐给 App。
+
+NOTICE_KEY = "notice/v1/config.json"
+MAX_NOTICE_BYTES = 256 * 1024
+MAX_NOTICE_ITEMS = 50        # notices / exams 各自最多 50 条
+
 # planId 会直接拼进对象 key，**必须**先校验形状：
 # 否则 id = "../../../x" 就能让 get / delete 打到别的 key 上。
 _PLAN_ID_RE = re.compile(r"^[0-9a-f]{6}$")
@@ -526,7 +538,22 @@ def h_index(payload: dict):
         "updatedAt": _as_int(p.get("updatedAt")),
     } for p in idx.get("plans") or []]
 
-    return ok(updatedAt=_as_int(idx.get("updatedAt")), plans=plans)
+    fields = {"updatedAt": _as_int(idx.get("updatedAt")), "plans": plans}
+
+    # 便车（2026-12-23）：请求带 withNotice 时，顺手把通知 / 考级配置捎回去。
+    # 客户端每天同步班级日程时就会带上它，当天已经同步过就不必再单独调 /notice
+    # （云函数按次计费）。读不到、解析失败一律**省略该字段** —— 便车只能是顺路，
+    # 绝不能因为它让主业务响应变成失败。
+    if _truthy(payload.get("withNotice")):
+        try:
+            notice_cfg = read_notice_config()
+        except Exception as e:
+            print(f"[classplan] index 便车读通知配置失败: {type(e).__name__}: {e}")
+            notice_cfg = None
+        if notice_cfg is not None:
+            fields["notice"] = notice_cfg
+
+    return ok(**fields)
 
 
 def h_get(payload: dict):
@@ -713,11 +740,114 @@ def h_delete(payload: dict):
     return ok()
 
 
+# ── 通知下发：/classplan/notice ───────────────────────────────────
+#
+# 配置整份放 OSS `notice/v1/config.json`，格式见同目录
+# `notice.example.json` 与 README「通知下发」一节。
+
+def empty_notice_config() -> dict:
+    """对象还没上传 / 是空文件时的「合法的空配置」。
+
+    客户端拿到它会正常落库（revision 0、空列表），考级仍走本地内置兜底。
+    """
+    return {"schema": 1, "revision": 0, "notices": [], "exams": []}
+
+
+def _normalize_notice_config(data):
+    """轻量结构校验：保证能原样 JSON 化、条目都是对象、数量有上限。
+
+    返回新的 dict（未知字段原样保留 —— 客户端向前兼容，服务端不替它裁剪）；
+    根不是对象时返回 None。字段级别的校验（时间、placement、action 白名单）
+    在客户端做，那边有单测，也能跟着 App 版本收紧。
+    """
+    if not isinstance(data, dict):
+        return None
+    out = dict(data)
+
+    schema = out.get("schema", 1)
+    if isinstance(schema, bool) or not isinstance(schema, int):
+        schema = 1
+    revision = out.get("revision", 0)
+    if isinstance(revision, bool) or not isinstance(revision, int):
+        revision = 0
+
+    notices = out.get("notices")
+    notices = [n for n in notices if isinstance(n, dict)] if isinstance(notices, list) else []
+    exams = out.get("exams")
+    exams = [e for e in exams if isinstance(e, dict)] if isinstance(exams, list) else []
+
+    out["schema"] = schema
+    out["revision"] = revision
+    out["notices"] = notices[:MAX_NOTICE_ITEMS]
+    out["exams"] = exams[:MAX_NOTICE_ITEMS]
+    return out
+
+
+def read_notice_config():
+    """读通知配置。
+
+    返回值三态：
+      dict  —— 合法配置；对象不存在 / 空文件返回 [empty_notice_config]（不算错）
+      None  —— OSS 不通 / 非 200 / 超过大小 / 不是合法 JSON / 根不是对象
+    **None 绝不能当成空配置下发给客户端**：客户端会缓存一整天，
+    一次 OSS 抖动就会把真正的通知和考级期次冲成空。
+    """
+    try:
+        status, _, raw = oss("GET", NOTICE_KEY)
+    except Exception as e:
+        print(f"[classplan] 读通知配置异常: {type(e).__name__}: {e}")
+        return None
+    if status == 404:
+        return empty_notice_config()
+    if status != 200:
+        print(f"[classplan] 读通知配置失败（status={status}）")
+        return None
+    if not raw or not raw.strip():
+        return empty_notice_config()
+    if len(raw) > MAX_NOTICE_BYTES:
+        print(f"[classplan] 通知配置过大（{len(raw)} 字节，上限 {MAX_NOTICE_BYTES}）")
+        return None
+    try:
+        # utf-8-sig：容忍 Windows 编辑器 / 控制台粘贴带进来的 BOM
+        data = json.loads(raw.decode("utf-8-sig"))
+    except Exception as e:
+        print(f"[classplan] 通知配置解析失败: {type(e).__name__}: {e}")
+        return None
+    cfg = _normalize_notice_config(data)
+    if cfg is None:
+        print("[classplan] 通知配置根节点不是对象")
+    return cfg
+
+
+def _truthy(value) -> bool:
+    """便车开关的宽松判据：JSON 里可能是 true / 1，query 里是字符串 "1"/"true"。"""
+    if isinstance(value, bool):
+        return value
+    if isinstance(value, (int, float)):
+        return value != 0
+    if isinstance(value, str):
+        return value.strip().lower() in ("1", "true", "yes", "on")
+    return False
+
+
+def h_notice(payload: dict):
+    """GET / POST /classplan/notice —— 通用通知 + 经典等级考期次配置。
+
+    成功：`{"ok":true,"config":{...}}`；对象不存在/为空返回空配置（仍 ok=true）；
+    OSS 故障或配置损坏返回 502 `server_error`，客户端按失败处理（不缓存、不改 fetchedAt）。
+    """
+    cfg = read_notice_config()
+    if cfg is None:
+        return fail(502, "server_error", "通知配置暂时读不到，请稍后重试")
+    return ok(config=cfg)
+
+
 ROUTES = {
     "/classplan/index": h_index,
     "/classplan/get": h_get,
     "/classplan/publish": h_publish,
     "/classplan/delete": h_delete,
+    "/classplan/notice": h_notice,
 }
 
 

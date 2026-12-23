@@ -1,6 +1,8 @@
 package com.gzucm.pocket.ui.today
 
+import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.background
+import androidx.compose.foundation.basicMarquee
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.combinedClickable
@@ -51,13 +53,19 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.gzucm.pocket.core.AgendaOccurrence
 import com.gzucm.pocket.core.CourseSession
+import com.gzucm.pocket.core.NoCoursesInWindowText
+import com.gzucm.pocket.core.NoticeItem
+import com.gzucm.pocket.core.NoticeSeverity
 import com.gzucm.pocket.core.PowerDaily
 import com.gzucm.pocket.core.PowerInfo
 import com.gzucm.pocket.core.Semester
+import com.gzucm.pocket.core.TodayCourses
 import com.gzucm.pocket.core.TodayLogic
 import com.gzucm.pocket.core.TodayBlock
 import com.gzucm.pocket.core.TodaySections
 import com.gzucm.pocket.core.Weather
+import com.gzucm.pocket.core.endMinutesOf
+import com.gzucm.pocket.core.startMinutesOf
 import com.gzucm.pocket.ui.components.Fmt
 import com.gzucm.pocket.ui.components.LocalFloatingBarInset
 import com.gzucm.pocket.ui.icons.AppIcons
@@ -70,6 +78,64 @@ import java.time.LocalTime
 import java.time.format.DateTimeFormatter
 
 private val Cn = arrayOf("周一", "周二", "周三", "周四", "周五", "周六", "周日")
+
+/**
+ * 「课程」那一块要画什么。
+ *
+ * [isToday] 决定时间轴按不按当前时间画已上/正在上：展示未来某天（[TodayCourses.NextDay]）
+ * 时全部按未开始画，不能因为是晚上就把周一的课画成已上完的灰色。
+ * [emptyText] 只在 [sessions] 为空时用，区分「今天没有课」（从未同步 / 无课表）与
+ * 「七天内没课」（未来 7 天窗口里真的没课）。
+ */
+private data class CourseSectionState(
+    val title: String,
+    val sessions: List<CourseSession>,
+    val isToday: Boolean,
+    val emptyText: String,
+)
+
+/**
+ * 把 [TodayCourses] 解析结果翻译成课程块的标题与内容。
+ *
+ * 标题按**实际日期**生成，不能写死「明日课程」—— 周六上完课跳到的可能是周一（+2 天）。
+ * 明天用相对说法更好认；更远的日子直接写「周X课程 · 12月26日」。
+ */
+private fun courseSectionState(plan: TodayCourses, today: LocalDate): CourseSectionState =
+    when (plan) {
+        is TodayCourses.Today -> CourseSectionState(
+            title = "今日课程",
+            sessions = plan.sessions,
+            isToday = true,
+            emptyText = "今天没有课",
+        )
+
+        is TodayCourses.NextDay -> {
+            val wd = Cn[plan.day.dayOfWeek.value - 1]
+            val date = "${plan.day.monthValue}月${plan.day.dayOfMonth}日"
+            CourseSectionState(
+                title = if (plan.day == today.plusDays(1)) "明日课程 · $date $wd"
+                else "${wd}课程 · $date",
+                sessions = plan.sessions,
+                isToday = false,
+                emptyText = "今天没有课",
+            )
+        }
+
+        TodayCourses.NoneInWindow -> CourseSectionState(
+            title = "今日课程",
+            sessions = emptyList(),
+            isToday = true,
+            emptyText = NoCoursesInWindowText,
+        )
+
+        // 课表为空 / 学期未知：保持原来的「今天没有课」空态，不能误报「七天内没课」
+        TodayCourses.NoTimetable -> CourseSectionState(
+            title = "今日课程",
+            sessions = emptyList(),
+            isToday = true,
+            emptyText = "今天没有课",
+        )
+    }
 
 @Composable
 fun TodayScreen(
@@ -108,7 +174,7 @@ fun TodayScreen(
     onAgendaClick: (AgendaOccurrence) -> Unit = {},
     /**
      * 截止任务 / 待办（已按紧急度排好，含已完成的沉底项）。
-     * 单独一路传，不受「显示明天」的日期过滤影响 —— 任务在截止前每天都显示。
+     * 单独一路传，不按日期过滤 —— 任务在截止前每天都显示。
      */
     taskCards: List<AgendaOccurrence> = emptyList(),
     /** 勾选截止任务 / 待办（已完成）。任务卡在首页和日程页都有勾选圈 */
@@ -151,6 +217,17 @@ fun TodayScreen(
     weatherPlaceLabel: String = Weather.CityLabel,
     /** 点天气卡上的地点：进「天气位置」选择页（设置面板里的那个子页） */
     onOpenWeatherPlace: () -> Unit = {},
+    /**
+     * 云端下发的通用通知横幅（`placement == "banner"`，已由调用方按时间窗 / 版本 /
+     * 学段 / 优先级挑好；null = 不显示）。
+     *
+     * 默认 null、且追加在参数表最后：现有调用（含按位置传参的截图测试）行为零变化。
+     * 显示在标题栏下方、内容上方，跑马灯循环滚动；考级提醒横幅不在这里（那是
+     * 成绩页考级 Tab 自己的 ExamBanner）。
+     */
+    noticeBanner: NoticeItem? = null,
+    /** 点通用通知横幅：调用方执行它的第一个非 DISMISS 动作 */
+    onNoticeBannerClick: () -> Unit = {},
 ) {
     // today 也挂在同一个 tick 上：停在首页跨过 0 点后要切到新的一天，
     // 下面 remember(…, today) 那几处才会重算
@@ -174,18 +251,18 @@ fun TodayScreen(
         sessions.filter { it.week == currentWeek }
     }
 
-    // 今天最后一节课结束之后，首页就该看明天的了
-    val todayDone = todaySessions.isNotEmpty() &&
-        nowMin > (todaySessions.maxOfOrNull { parseMinutes(it.endTime) } ?: 0)
-    val tomorrowSessions = remember(sessions, semester, today) {
-        val sem = semester ?: return@remember emptyList()
-        val d = today.plusDays(1)
-        val w = sem.weekOf(d)
-        if (w < 1 || w > sem.totalWeeks) emptyList()
-        else sessions.filter { it.week == w && it.weekday == d.dayOfWeek.value }
-            .sortedBy { it.startUnit }
+    /*
+     * 今日课程展示哪一天（2026-12-23 致辉定稿，取代原来的「只看明天」）：
+     *   今天还有没上完的课 → 今天的全部课程；
+     *   今天没课 / 已全部上完 → 未来 7 天（today+1…today+7）里第一个有课日；
+     *   7 天内都没课 → 空态「七天内没课」；
+     *   课表为空 / 学期未知 → 原来的空态，不误报「七天内没课」。
+     * 判定逻辑在 core 纯函数 [TodayCourses] 里，桌面 4x4 小部件共用同一套口径。
+     */
+    val coursePlan = remember(sessions, semester, today, nowMin) {
+        TodayCourses.resolve(sessions, semester, today, nowMin)
     }
-    val showingTomorrow = todayDone && tomorrowSessions.isNotEmpty()
+    val courseState = remember(coursePlan, today) { courseSectionState(coursePlan, today) }
 
     /*
      * 未来 N 天的日程 / 考试（不含今天）。
@@ -199,13 +276,13 @@ fun TodayScreen(
     }
 
     /*
-     * 今日页的日程：只跟着「显示今天还是明天」切换，不改 [todayDone] 的判定
-     * （那是按最后一节课算的，把日程混进去会让首页提前翻到明天）。
+     * 今日页的日程：**始终显示今天**，不跟课程卡切到未来某天（2026-12-23 致辉确认）。
+     * 课程卡可以预告下周一的课，但今天的日程 / 作业不会因为课切走了就不用管。
+     * 待办卡本来就不按日期过滤，这里只过滤今天的日程与考试。
      */
-    val shownAgenda = remember(agendaOccurrences, today, showingTomorrow) {
-        val d = if (showingTomorrow) today.plusDays(1) else today
+    val shownAgenda = remember(agendaOccurrences, today) {
         agendaOccurrences
-            .filter { it.date == d }
+            .filter { it.date == today }
             // 入参是「日程 + 考试」两段拼接的，各自有序、合起来不一定有序：
             // 同一天里必须再按开考/开始时间排一次，否则上午的考试会落到晚上的日程下面
             .sortedWith(compareBy({ it.startMinute }, { it.title }))
@@ -259,6 +336,11 @@ fun TodayScreen(
                 )
 
                 Spacer(Modifier.height(16.dp))
+
+                if (noticeBanner != null) {
+                    RemoteNoticeBanner(item = noticeBanner, onClick = onNoticeBannerClick)
+                    Spacer(Modifier.height(12.dp))
+                }
 
                 if (!notice.isNullOrBlank()) {
                     NoticeBar(notice = notice, onOpenLogin = onOpenLogin)
@@ -334,13 +416,16 @@ fun TodayScreen(
                     ) {
                         item {
                             CourseSection(
-                                title = if (showingTomorrow) "明日课程" else "今日课程",
-                                sessions = if (showingTomorrow) tomorrowSessions else todaySessions,
+                                title = courseState.title,
+                                sessions = courseState.sessions,
                                 syncing = syncing,
                                 allEmpty = sessions.isEmpty(),
                                 progressDone = progressDone,
                                 progressTotal = progressTotal,
                                 onCourseClick = onCourseClick,
+                                isToday = courseState.isToday,
+                                nowMinutes = nowMin,
+                                emptyText = courseState.emptyText,
                             )
                         }
                         /*
@@ -399,6 +484,11 @@ fun TodayScreen(
 
                 Spacer(Modifier.height(16.dp))
 
+                if (noticeBanner != null) {
+                    RemoteNoticeBanner(item = noticeBanner, onClick = onNoticeBannerClick)
+                    Spacer(Modifier.height(12.dp))
+                }
+
                 if (!notice.isNullOrBlank()) {
                     NoticeBar(notice = notice, onOpenLogin = onOpenLogin)
                     Spacer(Modifier.height(12.dp))
@@ -423,17 +513,21 @@ fun TodayScreen(
                     if (block == TodayBlock.TASKS && !hasTaskSection) return@forEach
                     when (block) {
                         TodayBlock.COURSE -> CourseSection(
-                            title = if (showingTomorrow) "明日课程" else "今日课程",
-                            sessions = if (showingTomorrow) tomorrowSessions else todaySessions,
+                            title = courseState.title,
+                            sessions = courseState.sessions,
                             syncing = syncing,
                             allEmpty = sessions.isEmpty(),
                             progressDone = progressDone,
                             progressTotal = progressTotal,
                             onCourseClick = onCourseClick,
+                            isToday = courseState.isToday,
+                            nowMinutes = nowMin,
+                            emptyText = courseState.emptyText,
                         )
                         /*
-                         * 待办与日程用 today 的 agenda，不跟「明日课程」走：
-                         * 明天的课表可以预览，但今天的作业不会因为点了「明日」就不用交了。
+                         * 待办与日程始终用 today 的 agenda，不跟课程卡切到未来某天
+                         * （2026-12-23 致辉确认）：课程可以预告下周一，但今天的作业
+                         * 不会因为课表翻到别天就不用交了。
                          */
                         TodayBlock.TASKS -> TasksSection(
                             taskCards = taskCards,
@@ -583,6 +677,63 @@ private fun TodayTitleBar(
     }
 }
 
+/**
+ * 云端通用通知横幅（2026-12-23 加，`placement == "banner"`）。
+ *
+ * 做法照成绩页考级 Tab 的 ExamBanner：一行、左侧提示点 + 中间跑马灯 + 右侧箭头，
+ * 长文案靠 [basicMarquee] 循环滚动。配色按 severity：info 用主色、warn 用错误色。
+ * 有非 DISMISS 动作才可点（整条 clickable + 显示箭头）。
+ */
+@OptIn(ExperimentalFoundationApi::class)
+@Composable
+private fun RemoteNoticeBanner(
+    item: NoticeItem,
+    onClick: () -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    val scheme = MaterialTheme.colorScheme
+    val accent = if (item.severity == NoticeSeverity.WARN) scheme.error else scheme.primary
+    val shape = G3CornerShape(11.dp)
+    val canClick = item.primaryAction != null
+    Row(
+        modifier
+            .fillMaxWidth()
+            .clip(shape)
+            .background(accent.copy(alpha = 0.12f))
+            .border(0.6.dp, accent.copy(alpha = 0.35f), shape)
+            .then(if (canClick) Modifier.clickable(onClick = onClick) else Modifier)
+            .padding(start = 12.dp, end = 8.dp, top = 8.dp, bottom = 8.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        Box(
+            Modifier
+                .size(6.dp)
+                .clip(CircleShape)
+                .background(accent),
+        )
+        Spacer(Modifier.width(8.dp))
+        Text(
+            item.bannerText,
+            modifier = Modifier
+                .weight(1f)
+                .basicMarquee(iterations = Int.MAX_VALUE),
+            fontSize = 12.sp,
+            fontWeight = FontWeight.Medium,
+            color = accent,
+            maxLines = 1,
+        )
+        if (canClick) {
+            Spacer(Modifier.width(2.dp))
+            Icon(
+                AppIcons.ChevronRight,
+                contentDescription = null,
+                tint = accent,
+                modifier = Modifier.size(16.dp),
+            )
+        }
+    }
+}
+
 /** 登录过期之类的提示条，带「去登录」动作。 */
 @Composable
 private fun NoticeBar(notice: String, onOpenLogin: () -> Unit) {
@@ -614,8 +765,13 @@ private fun NoticeBar(notice: String, onOpenLogin: () -> Unit) {
 /**
  * 一节课的列表区：小标题 + 时间轴，或空态。
  *
- * [allEmpty] 用来区分「真的今天没课」和「课表还没抓完」——
- * 同步中且一条数据都没有时说「今天没有课」是在骗人。
+ * [allEmpty] 用来区分「真的没课」和「课表还没抓完」——
+ * 同步中且一条数据都没有时说「今天没有课 / 七天内没课」是在骗人。
+ *
+ * [emptyText] 由调用方按 [TodayCourses] 的结果给出：「今天没有课」（课表为空 / 未同步完）
+ * 或「七天内没课」（未来 7 天窗口内真的没课）。
+ *
+ * [isToday] = false 时展示的是未来某天（如周一），时间轴全部按未开始画。
  *
  * 2026-11-22 起这里**只画课表**：待办与日程已经独立成 [TasksSection]，
  * 进排序列表了（见 [com.gzucm.pocket.core.TodayBlock.TASKS]）。
@@ -629,6 +785,9 @@ private fun CourseSection(
     progressDone: Int,
     progressTotal: Int,
     onCourseClick: (CourseSession) -> Unit,
+    isToday: Boolean = true,
+    nowMinutes: Int = 0,
+    emptyText: String = "今天没有课",
 ) {
     val scheme = MaterialTheme.colorScheme
     Text(
@@ -636,6 +795,8 @@ private fun CourseSection(
         style = MaterialTheme.typography.titleMedium,
         fontWeight = FontWeight.Medium,
         color = scheme.onSurfaceVariant,
+        maxLines = 1,
+        overflow = TextOverflow.Ellipsis,
     )
     Spacer(Modifier.height(10.dp))
 
@@ -659,14 +820,19 @@ private fun CourseSection(
             } else {
                 Text(
                     // 只说没课 —— 日程挪到单独的块去了，别在这里替它下结论
-                    "今天没有课",
+                    emptyText,
                     style = MaterialTheme.typography.bodyMedium,
                     color = scheme.onSurfaceVariant,
                 )
             }
         }
     } else {
-        Timeline(sessions = sessions, onCourseClick = onCourseClick)
+        Timeline(
+            sessions = sessions,
+            onCourseClick = onCourseClick,
+            isToday = isToday,
+            nowMinutes = nowMinutes,
+        )
     }
 }
 
@@ -1214,18 +1380,32 @@ private fun nextSession(sessions: List<CourseSession>, week: Int): Pair<String, 
     return null
 }
 
+/**
+ * 课程时间轴。
+ *
+ * [isToday] = true：按 [nowMinutes]（由今日页的 30s tick 传进来）判定
+ * 已上完（变淡）/ 正在上（高亮 + 徽标）/ 未开始，口径与 [com.gzucm.pocket.core.phaseOf] 一致
+ * （正在上含开始不含结束）。
+ *
+ * [isToday] = false：展示的是未来某天的课（如周六跳到的下周一）。
+ * 此时**一律按未开始画**——不能因为现在是晚上就把周一的课画成灰色、或者把
+ * 某节恰好和当前时刻相近的课标成「正在上」。
+ */
 @Composable
-private fun Timeline(sessions: List<CourseSession>, onCourseClick: (CourseSession) -> Unit) {
-    val now = LocalTime.now()
-    val nowMinutes = now.hour * 60 + now.minute
-
+private fun Timeline(
+    sessions: List<CourseSession>,
+    onCourseClick: (CourseSession) -> Unit,
+    isToday: Boolean = true,
+    nowMinutes: Int = 0,
+) {
     Column {
         sessions.forEachIndexed { i, s ->
             val color = courseColor(s.name)
-            val endMin = parseMinutes(s.endTime)
-            val startMin = parseMinutes(s.startTime)
-            val isPast = nowMinutes > endMin
-            val isOngoing = nowMinutes in startMin..endMin
+            val endMin = endMinutesOf(s)
+            val startMin = startMinutesOf(s)
+            // 未来某天：全部按未开始处理（isPast / isOngoing 都是 false）
+            val isPast = isToday && nowMinutes >= endMin
+            val isOngoing = isToday && nowMinutes >= startMin && nowMinutes < endMin
 
             Row(Modifier.fillMaxWidth()) {
                 // 时间轴
@@ -1392,7 +1572,19 @@ private fun PowerCard(
 ) {
     if (power == null) return
     val scheme = MaterialTheme.colorScheme
-    val accent = if (power == null) scheme.onSurfaceVariant else scheme.primary
+    /*
+     * 欠费 / 未知 / 0 度（2026-12-23）：
+     *   · 真实负数：负号正常显示，数值与说明都用 error 色，右侧写「已欠费」
+     *   · 未知（balanceKnown = false）或 0 度：不当成可信的 0 度，显示「-- / 未查到」
+     */
+    val known = power.balanceKnown
+    val debt = known && power.balance < 0
+    val suspiciousZero = known && power.balance == 0.0
+    val accent = when {
+        debt -> scheme.error
+        !known || suspiciousZero -> scheme.onSurfaceVariant
+        else -> scheme.primary
+    }
     Box(
         Modifier
             .fillMaxWidth()
@@ -1426,7 +1618,8 @@ private fun PowerCard(
                     }
                 }
                 Text(
-                    staleText ?: power?.roomLabel ?: "尚未同步",
+                    staleText ?: if (!known || suspiciousZero) "未查到 · 点此同步"
+                    else power.roomLabel,
                     fontSize = 10.5.sp,
                     color = if (staleText != null) scheme.primary.copy(alpha = 0.85f)
                     else scheme.onSurfaceVariant.copy(alpha = 0.7f),
@@ -1435,29 +1628,40 @@ private fun PowerCard(
             Spacer(Modifier.height(8.dp))
             Row(verticalAlignment = Alignment.Bottom) {
                 Text(
-                    if (power == null) "--" else formatBalance(power.balance),
+                    if (!known || suspiciousZero) "--" else formatBalance(power.balance),
                     fontSize = 30.sp,
                     fontWeight = FontWeight.Medium,
                     color = accent,
                     letterSpacing = (-1).sp,
                 )
-                Spacer(Modifier.width(5.dp))
-                Text(
-                    power?.unit ?: "度",
-                    fontSize = 13.sp,
-                    color = scheme.onSurfaceVariant,
-                    modifier = Modifier.padding(bottom = 4.dp),
-                )
+                if (known && !suspiciousZero) {
+                    Spacer(Modifier.width(5.dp))
+                    Text(
+                        power.unit,
+                        fontSize = 13.sp,
+                        color = scheme.onSurfaceVariant,
+                        modifier = Modifier.padding(bottom = 4.dp),
+                    )
+                }
                 Spacer(Modifier.weight(1f))
                 val avg = averageUsage(daily)
-                if (avg > 0) {
+                if (avg > 0 || debt) {
                     Column(horizontalAlignment = Alignment.End) {
-                        Text(
-                            "日均 ${Fmt.d2(avg)} 度",
-                            fontSize = 11.sp,
-                            color = scheme.onSurfaceVariant,
-                        )
-                        if (power != null && power.balance > 0) {
+                        if (avg > 0) {
+                            Text(
+                                "日均 ${Fmt.d2(avg)} 度",
+                                fontSize = 11.sp,
+                                color = scheme.onSurfaceVariant,
+                            )
+                        }
+                        if (debt) {
+                            Text(
+                                "已欠费 ${Fmt.d2(-power.balance)} 度",
+                                fontSize = 10.5.sp,
+                                fontWeight = FontWeight.Medium,
+                                color = scheme.error,
+                            )
+                        } else if (known && power.balance > 0) {
                             val days = power.balance / avg
                             Text(
                                 if (days < 1) "不足 1 天"

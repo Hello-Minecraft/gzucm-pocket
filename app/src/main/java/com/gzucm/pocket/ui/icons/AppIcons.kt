@@ -239,6 +239,14 @@ object AppIcons {
         )
     }
 
+    /** Rounded.MoreVert：内置网页顶栏右上角的「更多」（⋮） */
+    val MoreVert: ImageVector by lazy {
+        icon(
+            "MoreVert",
+            "M12 8 c1.1 0 2 -0.9 2 -2 s-0.9 -2 -2 -2 s-2 0.9 -2 2 s0.9 2 2 2 Z M12 10 c-1.1 0 -2 0.9 -2 2 s0.9 2 2 2 s2 -0.9 2 -2 s-0.9 -2 -2 -2 Z M12 16 c-1.1 0 -2 0.9 -2 2 s0.9 2 2 2 s2 -0.9 2 -2 s-0.9 -2 -2 -2 Z"
+        )
+    }
+
 }
 
 /**

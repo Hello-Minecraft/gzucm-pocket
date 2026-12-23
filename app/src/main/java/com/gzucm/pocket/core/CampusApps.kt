@@ -169,6 +169,25 @@ val CampusApps: List<CampusApp> = listOf(
     ),
 
     // ── 其他 ──
+    /*
+     * 国家中医药经典能力等级考试（成绩查询）。
+     *
+     * 2026-12-23 加：下半年试点成绩 12-22 16:00 起可查（窗口、直达地址、提醒文案
+     * 统一收在 core/ClassicExam.kt，换期只改那一处）。
+     *
+     * 入口直达考生服务平台的成绩查询登录页（用户名 / 密码 / 验证码）——
+     * 跟学校 CAS 无关，要考生报名时的账号；不是教务系统的数据，App 不抓取。
+     * 名字取短名「经典等级考」：工作台格子 11sp 两行放得下，搜索「经典」「等级考」都能搜到。
+     *
+     * desktopMode = true：查询页没有 viewport meta、是 PC 端 Bootstrap 布局，
+     * 不开整体缩放的话右侧表单会落到视口外（同教务网页版那些 PC 页）。
+     */
+    CampusApp(
+        "classicexam",
+        "经典等级考",
+        ClassicExam.QUERY_URL,
+        desktopMode = true,
+    ),
     CampusApp("booking", "预约中心", "https://i.gzucm.edu.cn/yy-sys/"),
     CampusApp(
         "smartedu",

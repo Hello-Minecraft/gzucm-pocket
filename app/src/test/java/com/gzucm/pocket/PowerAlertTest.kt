@@ -103,4 +103,113 @@ class PowerAlertTest {
         val attempted = checked - 60_000L
         assertTrue(PowerAlert.needsAutoSync(checked, attempted, now))
     }
+
+    // ── 进电费页是否自动弹窗：今日成功过就不同步（2026-12-23 口径） ──────
+
+    private val zone = java.time.ZoneId.of("Asia/Shanghai")
+
+    /** 按东八区本地时间造时间戳，免得测试跟着运行机器的时区飘 */
+    private fun ts(y: Int, mo: Int, d: Int, h: Int, mi: Int, s: Int = 0): Long =
+        java.time.LocalDateTime.of(y, mo, d, h, mi, s).atZone(zone).toInstant().toEpochMilli()
+
+    private val todayNoon = ts(2026, 12, 23, 12, 0)
+
+    @Test
+    fun `今天成功同步过就不自动弹`() {
+        val checked = ts(2026, 12, 23, 9, 30)
+        assertFalse(PowerAlert.shouldAutoSyncOnEnter(checked, 0L, todayNoon, zone))
+    }
+
+    @Test
+    fun `今天零点刚成功过 晚上进电费页也不弹`() {
+        assertFalse(
+            PowerAlert.shouldAutoSyncOnEnter(
+                ts(2026, 12, 23, 0, 0, 0),
+                0L,
+                ts(2026, 12, 23, 23, 59, 59),
+                zone,
+            )
+        )
+    }
+
+    @Test
+    fun `昨天成功过 今天要自动弹`() {
+        val checked = ts(2026, 12, 22, 21, 0)
+        assertTrue(PowerAlert.shouldAutoSyncOnEnter(checked, 0L, todayNoon, zone))
+    }
+
+    @Test
+    fun `从未成功同步过要自动弹`() {
+        assertTrue(PowerAlert.shouldAutoSyncOnEnter(0L, 0L, todayNoon, zone))
+    }
+
+    @Test
+    fun `跨午夜边界 昨天2359成功 今天0000要弹`() {
+        // 只差一分钟，但已经是新的一天
+        val checked = ts(2026, 12, 22, 23, 59, 0)
+        val now = ts(2026, 12, 23, 0, 0, 0)
+        assertTrue(PowerAlert.shouldAutoSyncOnEnter(checked, 0L, now, zone))
+    }
+
+    @Test
+    fun `跨午夜边界 今天0000成功 今天2359不弹`() {
+        val checked = ts(2026, 12, 23, 0, 0, 0)
+        val now = ts(2026, 12, 23, 23, 59, 0)
+        assertFalse(PowerAlert.shouldAutoSyncOnEnter(checked, 0L, now, zone))
+    }
+
+    @Test
+    fun `今天成功过 之后又失败过一次 仍然不弹`() {
+        // 今日已成功优先于失败冷却
+        val checked = ts(2026, 12, 23, 8, 0)
+        val attempted = ts(2026, 12, 23, 11, 58)
+        assertFalse(PowerAlert.shouldAutoSyncOnEnter(checked, attempted, todayNoon, zone))
+    }
+
+    @Test
+    fun `从未成功过 刚失败5分钟 冷却期内不弹`() {
+        val attempted = todayNoon - 5 * 60_000L
+        assertFalse(PowerAlert.shouldAutoSyncOnEnter(0L, attempted, todayNoon, zone))
+    }
+
+    @Test
+    fun `昨天成功过 刚失败5分钟 冷却期内也不弹`() {
+        val checked = ts(2026, 12, 22, 20, 0)
+        val attempted = todayNoon - 5 * 60_000L
+        assertFalse(PowerAlert.shouldAutoSyncOnEnter(checked, attempted, todayNoon, zone))
+    }
+
+    @Test
+    fun `失败满10分钟冷却结束 可以再弹`() {
+        val attempted = todayNoon - 10 * 60_000L
+        assertTrue(PowerAlert.shouldAutoSyncOnEnter(0L, attempted, todayNoon, zone))
+    }
+
+    @Test
+    fun `跨午夜失败冷却仍生效 昨天2355失败 今天0003不弹`() {
+        val attempted = ts(2026, 12, 22, 23, 55, 0)
+        val now = ts(2026, 12, 23, 0, 3, 0)
+        assertFalse(PowerAlert.shouldAutoSyncOnEnter(0L, attempted, now, zone))
+    }
+
+    @Test
+    fun `跨午夜失败冷却过后 今天0006可以弹`() {
+        val attempted = ts(2026, 12, 22, 23, 55, 0)
+        val now = ts(2026, 12, 23, 0, 6, 0)
+        assertTrue(PowerAlert.shouldAutoSyncOnEnter(0L, attempted, now, zone))
+    }
+
+    @Test
+    fun `同一天判定 按本地时区的自然日`() {
+        assertTrue(PowerAlert.isSameLocalDay(ts(2026, 12, 23, 0, 0), ts(2026, 12, 23, 23, 59), zone))
+        assertFalse(PowerAlert.isSameLocalDay(ts(2026, 12, 22, 23, 59), ts(2026, 12, 23, 0, 0), zone))
+        // 东八区 23:30 与 00:30 是同一天；同一对时间戳在 UTC 下分别是 15:30 和前一天 16:30，不同天
+        val a = ts(2026, 12, 23, 23, 30)
+        val b = ts(2026, 12, 23, 0, 30)
+        assertTrue(PowerAlert.isSameLocalDay(a, b, zone))
+        assertFalse(PowerAlert.isSameLocalDay(a, b, java.time.ZoneOffset.UTC))
+        // 没记录过（0）不算同一天
+        assertFalse(PowerAlert.isSameLocalDay(0L, todayNoon, zone))
+        assertFalse(PowerAlert.isSameLocalDay(todayNoon, 0L, zone))
+    }
 }

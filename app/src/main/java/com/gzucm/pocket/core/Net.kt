@@ -537,6 +537,87 @@ class SessionStore(context: Context) {
         set(v) = if (v == null) sp.edit().remove(KEY_WEATHER_CACHE).apply()
         else sp.edit().putString(KEY_WEATHER_CACHE, v).apply()
 
+    /**
+     * 已经点过「不再提醒」的经典等级考期次 id（如 `2026H2`）。
+     *
+     * 按**期次**记而不是记一个布尔：本期不想再弹，下一期（id 变了）要重新提醒。
+     * 逗号分隔存一串，风格和 `today_hidden` 一致；以后期次多了也不用加键。
+     *
+     * 注意它只关**弹窗**：考级页顶部的滚动横幅只看窗口开没开，不受这里影响
+     * （用户 2026-12-23 确认：两个按钮的语义就是「不再弹窗」而不是「不再提示」）。
+     */
+    var examReminderDismissedIds: Set<String>
+        get() {
+            val raw = sp.getString(KEY_EXAM_REMINDER_DISMISSED, null) ?: return emptySet()
+            return raw.split(',').map { it.trim() }.filter { it.isNotEmpty() }.toSet()
+        }
+        set(v) = sp.edit()
+            .putString(KEY_EXAM_REMINDER_DISMISSED, v.filter { it.isNotBlank() }.joinToString(","))
+            .apply()
+
+    /** 这一期是不是已经点了「不再提醒」 */
+    fun isExamReminderDismissed(examId: String): Boolean = examId in examReminderDismissedIds
+
+    /**
+     * 记下「这一期不再提醒」。
+     *
+     * 只往集合里加、不清别的 id：两期都点过不再提醒时两条都要留着，
+     * 否则改回旧期又会重新弹。
+     */
+    fun dismissExamReminder(examId: String) {
+        if (examId.isBlank()) return
+        examReminderDismissedIds = examReminderDismissedIds + examId
+    }
+
+    // ── 云端通知配置（2026-12-23 加，见 core/NoticeCenter.kt） ──────────
+    //
+    // 和考级弹窗的旧键 exam_reminder_dismissed 完全分开：旧逻辑（考级提醒的
+    // 「不再提醒」）仍走旧键，一个字都不动。
+
+    /** 最后一次成功拿到的完整 config JSON 原文（启动时恢复，离线也能弹） */
+    var noticeConfigJson: String?
+        get() = sp.getString(KEY_NOTICE_CONFIG, null)
+        set(v) = if (v == null) sp.edit().remove(KEY_NOTICE_CONFIG).apply()
+        else sp.edit().putString(KEY_NOTICE_CONFIG, v).apply()
+
+    /**
+     * 最近一次**成功**拉取通知配置的时间（单独拉 `/notice` 或班级日程便车带回都算）。
+     * 「每天最多一次」按它和本地自然日比较。
+     */
+    var noticeFetchedAt: Long
+        get() = sp.getLong(KEY_NOTICE_FETCHED_AT, 0L)
+        set(v) = sp.edit().putLong(KEY_NOTICE_FETCHED_AT, v).apply()
+
+    /** 最近一次单独拉取**失败**的时间（只用于 10 分钟冷却，不算成功） */
+    var noticeAttemptAt: Long
+        get() = sp.getLong(KEY_NOTICE_ATTEMPT_AT, 0L)
+        set(v) = sp.edit().putLong(KEY_NOTICE_ATTEMPT_AT, v).apply()
+
+    /**
+     * 已点过「不再提醒」的通用通知，存 `id:revision` 集合（逗号分隔，风格同
+     * [examReminderDismissedIds]）。同 id 的 revision 变了 key 就变了，会自动重新提醒。
+     */
+    var noticeDismissed: Set<String>
+        get() {
+            val raw = sp.getString(KEY_NOTICE_DISMISSED, null) ?: return emptySet()
+            return raw.split(',').map { it.trim() }.filter { it.isNotEmpty() }.toSet()
+        }
+        set(v) = sp.edit()
+            .putString(KEY_NOTICE_DISMISSED, v.filter { it.isNotBlank() }.joinToString(","))
+            .apply()
+
+    /** 这条通知的这个修订版是不是已经点过「不再提醒」 */
+    fun isNoticeDismissed(id: String, revision: Int): Boolean =
+        noticeKey(id, revision) in noticeDismissed
+
+    /** 记下这条通知的当前修订版已点「不再提醒」；只增不删，别的 id 不受影响 */
+    fun dismissNotice(id: String, revision: Int) {
+        if (id.isBlank()) return
+        noticeDismissed = noticeDismissed + noticeKey(id, revision)
+    }
+
+    private fun noticeKey(id: String, revision: Int) = "$id:$revision"
+
     private companion object {
         const val KEY_COOKIES = "cookies"
         const val KEY_SEMESTER = "semester"
@@ -595,6 +676,11 @@ class SessionStore(context: Context) {
         const val KEY_TODAY_ORDER = "today_order"
         const val KEY_TODAY_HIDDEN = "today_hidden"
         const val KEY_WEATHER_CACHE = "weather_cache"
+        const val KEY_EXAM_REMINDER_DISMISSED = "exam_reminder_dismissed"
+        const val KEY_NOTICE_CONFIG = "notice_config_json"
+        const val KEY_NOTICE_FETCHED_AT = "notice_fetched_at"
+        const val KEY_NOTICE_ATTEMPT_AT = "notice_attempt_at"
+        const val KEY_NOTICE_DISMISSED = "notice_dismissed"
     }
 }
 

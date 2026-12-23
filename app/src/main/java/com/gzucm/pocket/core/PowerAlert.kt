@@ -20,6 +20,8 @@ import androidx.work.WorkerParameters
 import com.gzucm.pocket.MainActivity
 import com.gzucm.pocket.R
 import java.text.SimpleDateFormat
+import java.time.Instant
+import java.time.ZoneId
 import java.util.Date
 import java.util.Locale
 import java.util.concurrent.TimeUnit
@@ -44,6 +46,9 @@ object PowerAlert {
 
     /** 数据超过这个时长就不提醒了，避免拿过期数据吓人 */
     private const val STALE_MS = 48L * 60 * 60 * 1000
+
+    /** 自动同步失败后多久内不再自动弹窗（手动点「更新」不受限） */
+    const val AUTO_SYNC_FAIL_COOLDOWN_MS = 10 * 60_000L
 
     fun ensureChannel(ctx: Context) {
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.O) return
@@ -142,11 +147,57 @@ object PowerAlert {
     }
 
     /**
-     * 是否该跑静默同步：每天只跑一次。
-     * 抽成纯函数是为了能测——「每次打开都跑一遍」是最容易写错的地方。
+     * 两个时间戳是不是同一个「本地自然日」。
+     *
+     * 用 java.time 按 [zone] 换算（minSdk 26 原生可用）。跨午夜时昨天 23:59 和
+     * 今天 00:00 虽然只差一分钟，也不算同一天 —— 新的一天该重新同步一次。
+     * 任一时间戳 <= 0（从没记录过）一律视为「不是同一天」。
      */
+    fun isSameLocalDay(
+        a: Long,
+        b: Long,
+        zone: ZoneId = ZoneId.systemDefault(),
+    ): Boolean {
+        if (a <= 0L || b <= 0L) return false
+        return Instant.ofEpochMilli(a).atZone(zone).toLocalDate() ==
+            Instant.ofEpochMilli(b).atZone(zone).toLocalDate()
+    }
+
     /**
-     * 进电费页时要不要自动弹窗同步。
+     * 进电费页时要不要自动弹窗同步（2026-12-23 致辉改口径：**今日同步成功过就不同步**）。
+     *
+     * 抽成纯函数是为了能测——「什么时候该弹 / 不该弹」是最容易写错的地方。
+     * RootScreen 进入电费页（tab == Power 且 phase == Ready）时调用它。
+     *
+     * 判定顺序：
+     *  1. [lastCheckedAt]（成功同步时间）是**今天**（[zone] 本地自然日）→ 不弹，
+     *     今天已经同步过了，没必要每次都同步
+     *  2. 上次成功之后又有过一次失败尝试，且距那次尝试还不到 [cooldownMs] → 不弹，
+     *     免得反复打断（失败后 10 分钟内不重试）
+     *  3. 其他情况（从没成功过 / 上次成功是昨天或更早 / 跨了午夜 / 冷却已过）→ 弹一次
+     *
+     * 注意不看 powerDirty：手动同步、刚登录都会打这个标记，拿它短路会让
+     * 「今日已成功同步过就不同步」失效（点完同步再进电费页又弹）。
+     */
+    fun shouldAutoSyncOnEnter(
+        lastCheckedAt: Long,
+        lastAttemptAt: Long,
+        now: Long = System.currentTimeMillis(),
+        zone: ZoneId = ZoneId.systemDefault(),
+        cooldownMs: Long = AUTO_SYNC_FAIL_COOLDOWN_MS,
+    ): Boolean {
+        if (isSameLocalDay(lastCheckedAt, now, zone)) return false
+        if (lastAttemptAt > lastCheckedAt && now - lastAttemptAt < cooldownMs) return false
+        return true
+    }
+
+    /**
+     * 旧的「按数据新鲜度（2 小时）」判定，**RootScreen 已不再用它做门控**。
+     *
+     * 2026-12-23 曾改成「每次进电费页都弹」，当天又按致辉口径收回为
+     * 「今日同步成功过就不同步」，由 [shouldAutoSyncOnEnter] 承担。
+     * 这里保留函数和它的单测，供仍想按新鲜度判断的调用方使用；
+     * 后台巡检的 [CheckWorker] 走的是 [shouldNotify]，不受影响。
      *
      * - 从没成功过 → 要
      * - 距上次成功超过 [staleMs]（默认 2 小时）→ 要
@@ -157,7 +208,7 @@ object PowerAlert {
         lastAttemptAt: Long,
         now: Long = System.currentTimeMillis(),
         staleMs: Long = 2 * 60 * 60_000L,
-        cooldownMs: Long = 10 * 60_000L,
+        cooldownMs: Long = AUTO_SYNC_FAIL_COOLDOWN_MS,
     ): Boolean {
         if (lastAttemptAt > lastCheckedAt && now - lastAttemptAt < cooldownMs) return false
         return lastCheckedAt <= 0L || now - lastCheckedAt >= staleMs

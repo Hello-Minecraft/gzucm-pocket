@@ -466,10 +466,13 @@ class WidgetRenderTest {
     }
 
     @Test
-    fun `4x4_今天课都上完时给空态文案`() {
+    fun `4x4_今天课都上完且七天内都没课时提示七天内没课`() {
+        // 新规则（2026-12-23）：今天上完不再直接说「今天没课了」，而是往后找 7 天；
+        // normalMonday 只有第 1 周周一有课，周一 21:00 往后 7 天（周二…下周一，第 2 周）全没课
         val list = WidgetRender.todayCourses(normalMonday(), at(0, 21, 0))
         assertTrue(list.rows.isEmpty())
-        assertEquals("今天没课了", list.emptyText)
+        assertEquals("七天内没课", list.emptyText)
+        assertNull("今天没课了不再作为 4x4 的空态文案", list.shownDay)
     }
 
     @Test
@@ -477,6 +480,113 @@ class WidgetRenderTest {
         val list = WidgetRender.todayCourses(snapshot(), at(0, 10, 0))
         assertTrue(list.rows.isEmpty())
         assertEquals("打开 App 同步课表", list.emptyText)
+        // 从没同步过 / 课表为空：不能说成「七天内没课」
+        assertNull(list.shownDay)
+    }
+
+    @Test
+    fun `4x4_今天没课时展示未来七天内第一个有课日的全部课程`() {
+        // 今天周一没课；周二有一门、周三有两门 → 应展示周二那天的全部课程（全部 UPCOMING）
+        val data = snapshot(
+            s("方剂学", weekday = 2, startUnit = 1, endUnit = 2, startTime = "08:30", endTime = "10:00"),
+            s("中药学", weekday = 2, startUnit = 5, endUnit = 6, startTime = "13:10", endTime = "14:40"),
+            s("周三课", weekday = 3, startUnit = 1, endUnit = 2, startTime = "08:30", endTime = "10:00"),
+        )
+        // 周一 21:00（今天本来就没课）
+        val list = WidgetRender.todayCourses(data, at(0, 21, 0))
+
+        assertNull(list.emptyText)
+        assertEquals(monday.plusDays(1), list.shownDay)
+        assertEquals(listOf("方剂学", "中药学"), list.rows.map { it.name })
+        assertTrue("未来某天的课一律按未开始，不能标正在上", list.rows.all { it.state == TodayRowState.UPCOMING })
+    }
+
+    @Test
+    fun `4x4_今天上完后展示下一个有课日而不是只写今天没课了`() {
+        // 周一 21:00：今天的课都上完；明天（周二）有课 → 展示周二，shownDay 指到周二
+        val data = snapshot(
+            s("今天的中药学", weekday = 1, startUnit = 1, endUnit = 2, startTime = "08:30", endTime = "10:00"),
+            s("明天的方剂学", weekday = 2, startUnit = 3, endUnit = 4, startTime = "10:20", endTime = "11:50", teacher = "张伟,李娜"),
+        )
+        val list = WidgetRender.todayCourses(data, at(0, 21, 0))
+
+        assertNull(list.emptyText)
+        assertEquals(monday.plusDays(1), list.shownDay)
+        assertEquals(listOf("明天的方剂学"), list.rows.map { it.name })
+        assertEquals(TodayRowState.UPCOMING, list.rows[0].state)
+        assertEquals("张伟", list.rows[0].teacher)
+        assertEquals("3-4", list.rows[0].unitText)
+        assertEquals("10:20", list.rows[0].timeText)
+    }
+
+    @Test
+    fun `4x4_周六上完课后跳过周日直接展示下周一`() {
+        // 第 1 周周六（dayOffset=5）上完课；下一有课日＝第 2 周周一（dayOffset=7）
+        val data = snapshot(
+            s("周六课", weekday = 6, startUnit = 1, endUnit = 2, startTime = "08:30", endTime = "10:00", week = 1),
+            s("下周一课", weekday = 1, startUnit = 1, endUnit = 2, startTime = "08:30", endTime = "10:00", week = 2),
+        )
+        // 周六 10:00：周六课刚结束 → 往前找 7 天，命中第 2 周周一
+        val list = WidgetRender.todayCourses(data, at(5, 10, 0))
+
+        assertNull(list.emptyText)
+        assertEquals(monday.plusDays(7), list.shownDay)
+        assertEquals(listOf("下周一课"), list.rows.map { it.name })
+        assertEquals(TodayRowState.UPCOMING, list.rows[0].state)
+    }
+
+    @Test
+    fun `4x4_七天内都没课时给七天内没课`() {
+        // 周二有课，但今天周六；未来 7 天（周日…下周六）全没课（第 2 周无课）
+        val data = snapshot(
+            s("周二课", weekday = 2, startUnit = 1, endUnit = 2, startTime = "08:30", endTime = "10:00", week = 1),
+        )
+        val list = WidgetRender.todayCourses(data, at(5, 10, 0))
+
+        assertTrue(list.rows.isEmpty())
+        assertEquals("七天内没课", list.emptyText)
+        assertNull(list.shownDay)
+    }
+
+    @Test
+    fun `4x4_正在上课时仍展示今天且标ONGOING`() {
+        // 10:40：中医诊断学 10:20-11:50 正在上 → Today，只列剩余，正在上的标 ONGOING
+        val list = WidgetRender.todayCourses(normalMonday(), at(0, 10, 40))
+
+        assertNull(list.emptyText)
+        assertNull("展示的是今天时 shownDay 为空，表头保持今天", list.shownDay)
+        assertEquals(listOf("中医诊断学"), list.rows.map { it.name })
+        assertEquals(TodayRowState.ONGOING, list.rows[0].state)
+    }
+
+    @Test
+    fun `4x4_第7天有课算命中第8天有课不算`() {
+        val todayDone = s("今天课", weekday = 1, startUnit = 1, endUnit = 2, startTime = "08:30", endTime = "10:00", week = 1)
+        // 第 7 天 = 下周一（第 2 周周一）
+        val seventh = s("第7天课", weekday = 1, startUnit = 1, endUnit = 2, startTime = "08:30", endTime = "10:00", week = 2)
+        val hit = WidgetRender.todayCourses(snapshot(todayDone, seventh), at(0, 21, 0))
+        assertEquals(monday.plusDays(7), hit.shownDay)
+        assertEquals(listOf("第7天课"), hit.rows.map { it.name })
+
+        // 第 8 天 = 下周二（第 2 周周二）：不在窗口内
+        val eighth = s("第8天课", weekday = 2, startUnit = 1, endUnit = 2, startTime = "08:30", endTime = "10:00", week = 2)
+        val miss = WidgetRender.todayCourses(snapshot(todayDone, eighth), at(0, 21, 0))
+        assertTrue(miss.rows.isEmpty())
+        assertEquals("七天内没课", miss.emptyText)
+    }
+
+    @Test
+    fun `4x4_未来某天超过max时截断`() {
+        val data = snapshot(
+            *(1..8).map { i ->
+                s("课$i", weekday = 2, startUnit = i, endUnit = i, startTime = "%02d:00".format(7 + i), endTime = "%02d:40".format(7 + i))
+            }.toTypedArray(),
+        )
+        // 周一 21:00：今天没课 → 周二有 8 门，只出 max=7 条
+        val list = WidgetRender.todayCourses(data, at(0, 21, 0), max = 7)
+        assertEquals(monday.plusDays(1), list.shownDay)
+        assertEquals(7, list.rows.size)
+        assertEquals("课7", list.rows.last().name)
     }
 
     @Test

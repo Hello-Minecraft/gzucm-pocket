@@ -120,7 +120,18 @@ data class FitnessGrade(
     val items: List<FitnessItem>,
 )
 
-/** 电费账户信息 */
+/**
+ * 电费账户信息。
+ *
+ * [balanceKnown] 显式区分「余额读到了（含 0 度和欠费负数）」和「余额未知」。
+ *
+ * 2026-12-23 之前用 `balance = -1.0` 当未知哨兵，结果真实欠费（-2.50 度）
+ * 和未知撞在一起，被上层当成「没读到」丢掉。现在哨兵只留给旧代码/测试兼容，
+ * 所有「未知 / 有效」判断一律看 [balanceKnown]。
+ *
+ * 带默认值 true：旧缓存 JSON 没有这个字段，反序列化后按「余额已知」处理，
+ * 和以前行为一致（旧缓存里只有正常余额，-1 从未落过盘）。
+ */
 @Serializable
 data class PowerInfo(
     val balance: Double,
@@ -130,6 +141,7 @@ data class PowerInfo(
     val schoolAreaNo: String,
     val buildingNo: String,
     val roomNum: String,
+    val balanceKnown: Boolean = true,
 )
 
 /** 某天的用电明细 */

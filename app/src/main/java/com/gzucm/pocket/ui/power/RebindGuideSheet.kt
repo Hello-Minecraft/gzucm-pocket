@@ -51,12 +51,21 @@ fun RebindGuideSheet(
      * 平板侧栏完全没有滑动效果。
      */
     visible: Boolean = true,
+    /**
+     * 标题。默认是「换宿舍了怎么办」；从「没查到电费 / 0 度」的绑定提示进来时
+     * 调用方可以换成「在小程序里绑定宿舍」—— 步骤和注意点完全一样。
+     */
+    heading: String = "换宿舍了怎么办",
+    /** 开头那句说明；null 用默认的改绑说明 */
+    intro: String? = null,
+    /** 平板侧栏 / 面板标题，默认沿用「换宿舍怎么办」 */
+    paneTitle: String = "换宿舍怎么办",
 ) {
     val scheme = MaterialTheme.colorScheme
     AdaptiveSheet(
         visible = visible,
         onDismiss = onDismiss,
-        paneTitle = "换宿舍怎么办",
+        paneTitle = paneTitle,
     ) {
         Column(
             Modifier
@@ -65,14 +74,14 @@ fun RebindGuideSheet(
                 .padding(bottom = 28.dp),
         ) {
             Text(
-                "换宿舍了怎么办",
+                heading,
                 style = MaterialTheme.typography.titleLarge,
                 fontWeight = FontWeight.Medium,
             )
             Spacer(Modifier.height(6.dp))
             Text(
-                "改绑宿舍只能在小程序里完成 —— 最后一步要点「交费」，" +
-                    "在 App 的浏览器里点不动支付",
+                intro ?: ("改绑宿舍只能在小程序里完成 —— 最后一步要点「交费」，" +
+                    "在 App 的浏览器里点不动支付"),
                 fontSize = 11.5.sp,
                 lineHeight = 17.sp,
                 color = scheme.onSurfaceVariant,

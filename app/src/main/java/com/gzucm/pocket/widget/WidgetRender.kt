@@ -1,7 +1,12 @@
 package com.gzucm.pocket.widget
 
+import com.gzucm.pocket.core.CourseSession
+import com.gzucm.pocket.core.NoCoursesInWindowText
+import com.gzucm.pocket.core.Semester
 import com.gzucm.pocket.core.SlotEndTimes
 import com.gzucm.pocket.core.SlotTimes
+import com.gzucm.pocket.core.TodayCourses
+import com.gzucm.pocket.core.endMinutesOf
 import com.gzucm.pocket.core.timeToMinutes
 import java.time.LocalDate
 import java.time.LocalDateTime
@@ -156,10 +161,17 @@ data class TodayRow(
     val colorIndex: Int = 0,
 )
 
-/** 4x4 今日课程的数据。[rows] 一门课一条，最多 7 条 */
+/**
+ * 4x4 今日课程的数据。[rows] 一门课一条，最多 7 条。
+ *
+ * [shownDay] = 这些课属于哪一天：null = 今天（表头保持今天）；非 null = 今天没课 /
+ * 已全部上完，展示的是未来 7 天内第一个有课日，Provider 用它生成表头，
+ * 让用户一眼看出桌面上的不是今天的课。
+ */
 data class TodayList(
     val rows: List<TodayRow>,
     val emptyText: String?,
+    val shownDay: LocalDate? = null,
 )
 
 /**
@@ -245,8 +257,17 @@ object WidgetRender {
     /** 一次都没同步过课表 */
     const val EmptyText = "打开 App 同步课表"
 
-    /** 今天（含之后）没有课了 */
+    /** 今天（含之后）没有课了 —— 2x1 / 2x2 / 4x2 沿用，本次不动它们 */
     const val NoMoreText = "今天没课了"
+
+    /**
+     * 4x4「今日课程」：今天没课 / 已全部上完，且未来 7 天内一天课都没有。
+     *
+     * 与 [NoMoreText]（「今天没课了」）分开：4x4 现在会往后找 7 天内第一个有课日，
+     * 找不到时要说清是「七天内」都没课，而不是含糊的「今天没课了」。
+     * 与今日页共用 core 的 [NoCoursesInWindowText]，两边文案不会走偏。
+     */
+    const val NoneInWindowText = NoCoursesInWindowText
 
     private val WEEKDAY_NAMES = arrayOf("周一", "周二", "周三", "周四", "周五", "周六", "周日")
 
@@ -515,30 +536,108 @@ object WidgetRender {
      * 「今天还剩哪几门课」，所以这里一门课只出一条，[TodayRow.unitText] 用
      * 「1-2」这种范围表示节次。
      *
-     * **已经上完的课会被过滤掉**（[WidgetCourse.endMinute] <= now）：课上完了
-     * 就往下轮转，部件里永远只剩「还有用的」那几门。正在上的保留。
+     * ## 展示哪一天（2026-12-23 致辉定稿，与今日页共用 [TodayCourses] 纯函数）
+     *
+     *   · 今天还有没上完的课 → 只列今天**还没结束**的课（正在上的保留、标 ONGOING），
+     *     和原来一样，表头也不变；
+     *   · 今天没课 / 已全部上完 → 取未来 7 天（today+1…today+7）里第一个有课日，
+     *     列出那天的**全部课程**，一律 UPCOMING（不标正在上），
+     *     [TodayList.shownDay] 带上是哪一天，Provider 据此把表头换成那天的日期；
+     *   · 未来 7 天都没课 → 空态 [NoneInWindowText]（「七天内没课」）；
+     *   · 快照为空 / 课表从未同步 / 学期不可用 → 空态 [EmptyText]（「打开 App 同步课表」）。
      *
      * 超过 [max] 条直接截断，不做「还有 N 节」那一行 —— 用户明确说超出就不显示。
      */
     fun todayCourses(snapshot: WidgetSnapshotData?, now: LocalDateTime, max: Int = 7): TodayList {
-        val today = snapshot?.let { coursesOn(it, now.toLocalDate()) }.orEmpty()
+        // 从未同步 / 空课表：新规则下也不能说「七天内没课」，那是误报
+        if (snapshot == null || snapshot.sessions.isEmpty()) {
+            return TodayList(emptyList(), EmptyText)
+        }
+        val semester = snapshot.toSemester()
+            ?: return TodayList(emptyList(), EmptyText)
+        val sessions = snapshot.sessions
+            .filter { it.startUnit > 0 }
+            .map { it.toCourseSession() }
         val nowMinute = now.hour * 60 + now.minute
 
-        val remaining = today.filter { it.endMinute > nowMinute }
-        if (remaining.isEmpty()) return TodayList(emptyList(), emptyText(snapshot))
+        return when (val plan = TodayCourses.resolve(sessions, semester, now.toLocalDate(), nowMinute)) {
+            is TodayCourses.Today -> {
+                // 今天还有没上完的课：已经结束的过滤掉，正在上的保留并标 ONGOING
+                val remaining = plan.sessions
+                    .filter { endMinutesOf(it) > nowMinute }
+                    .map { it.toWidgetCourse() }
+                    .distinctCourses()
+                    .take(max)
+                    .map { c ->
+                        rowOf(
+                            c = c,
+                            state = if (nowMinute >= c.startMinute) TodayRowState.ONGOING
+                            else TodayRowState.UPCOMING,
+                        )
+                    }
+                TodayList(remaining, null)
+            }
 
-        fun row(c: WidgetCourse) = TodayRow(
-            unitText = c.unitText,
-            timeText = c.startText,
-            name = c.name,
-            room = c.room,
-            teacher = c.teacherText,
-            state = if (nowMinute >= c.startMinute) TodayRowState.ONGOING else TodayRowState.UPCOMING,
-            colorIndex = colorIndexFor(c.name),
-        )
+            is TodayCourses.NextDay -> {
+                // 未来某天：列出那天的全部课程，一律按未开始（不能标成正在上）
+                val rows = plan.sessions
+                    .map { it.toWidgetCourse() }
+                    .distinctCourses()
+                    .take(max)
+                    .map { rowOf(it, TodayRowState.UPCOMING) }
+                TodayList(rows, null, shownDay = plan.day)
+            }
 
-        return TodayList(remaining.take(max).map(::row), null)
+            TodayCourses.NoneInWindow -> TodayList(emptyList(), NoneInWindowText)
+
+            TodayCourses.NoTimetable -> TodayList(emptyList(), EmptyText)
+        }
     }
+
+    private fun rowOf(c: WidgetCourse, state: TodayRowState) = TodayRow(
+        unitText = c.unitText,
+        timeText = c.startText,
+        name = c.name,
+        room = c.room,
+        teacher = c.teacherText,
+        state = state,
+        colorIndex = colorIndexFor(c.name),
+    )
+
+    /** 教务偶尔同一节课给两条（合班/分班各算一次），只留一条 —— 口径同 [coursesOn] */
+    private fun List<WidgetCourse>.distinctCourses(): List<WidgetCourse> =
+        distinctBy { "${it.name}|${it.startUnit}|${it.endUnit}|${it.startText}" }
+
+    /** 快照里的学期信息 → core [Semester]；起始日非法或 totalWeeks <= 0 时返回 null（按没课表处理） */
+    private fun WidgetSnapshotData.toSemester(): Semester? {
+        val start = runCatching { LocalDate.parse(semesterStart) }.getOrNull() ?: return null
+        if (totalWeeks <= 0) return null
+        return Semester.of("", "", start, totalWeeks)
+    }
+
+    private fun SnapshotSession.toCourseSession() = CourseSession(
+        name = name,
+        code = "",
+        teachers = teacher,
+        week = week,
+        weekday = weekday,
+        startUnit = startUnit,
+        endUnit = endUnit,
+        startTime = startTime,
+        endTime = endTime,
+        room = room,
+        category = "",
+    )
+
+    private fun CourseSession.toWidgetCourse() = WidgetCourse(
+        name = name,
+        room = room,
+        startTime = startTime,
+        endTime = endTime,
+        startUnit = startUnit,
+        endUnit = endUnit,
+        teacher = teachers,
+    )
 
     /**
      * 4x3 时间轴按**宿主实际给的格子高度**算最多画几门课。

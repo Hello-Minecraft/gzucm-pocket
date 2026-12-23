@@ -22,6 +22,8 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.DropdownMenu
+import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.LinearProgressIndicator
@@ -35,11 +37,13 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.toArgb
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.viewinterop.AndroidView
+import com.gzucm.pocket.core.ServiceHosts
 import com.gzucm.pocket.ui.icons.AppIcons
 
 /**
@@ -120,18 +124,38 @@ fun buildCampusWebView(ctx: Context, desktopMode: Boolean = false): WebView = We
 /**
  * 是不是校内域名。
  *
+ * 规则本体在 `core/ServiceHosts.kt`（2026-12-23 抽出，通知 `OPEN_URL` 动作
+ * 也要用同一份白名单）；这里保留同名转发，调用方和旧测试不用改。
+ *
  * 必须带那个点：直接 `endsWith("gzucm.edu.cn")` 会连 `notgzucm.edu.cn`、
  * `evil-gzucm.edu.cn` 一起放行，这种仿冒域名加一个假的统一身份认证页，
  * 就能把学号密码骗走。
  */
-internal fun isCampusHost(host: String): Boolean =
-    host == "gzucm.edu.cn" || host.endsWith(".gzucm.edu.cn")
+internal fun isCampusHost(host: String): Boolean = ServiceHosts.isCampusHost(host)
 
 /**
- * 拦截跳转：只放校内 http/https，其余一律拦住。
+ * 是不是国家中医药考试认证相关域名（规则见 [ServiceHosts.isExamHost]）。
+ *
+ * 2026-12-23 加：工作台放进了「经典等级考」的成绩查询入口 ——
+ * - 考生服务平台：`zyjdbm.oumakspt.com:9200`（成绩查询登录页所在）
+ * - 官网中国中医药考试认证网：`www.tcmtest.org.cn`（页面里的通知 / 返回官网链接）
+ */
+internal fun isExamHost(host: String): Boolean = ServiceHosts.isExamHost(host)
+
+/**
+ * 内置浏览器允许访问的域名：校内 + 国家考试认证相关（规则见 [ServiceHosts]）。
+ *
+ * 其它域名一律不放 —— 列表越短，被仿冒页面钓走账号的面越小。
+ */
+internal fun isAllowedServiceHost(host: String): Boolean = ServiceHosts.isAllowedServiceHost(host)
+
+/**
+ * 拦截跳转：只放校内和考试认证域名的 http/https，其余一律拦住。
  *
  * 校外链接刻意不给「用浏览器打开」的选项，这些页面多数要登录，跳出去也打不开，
- * 反而会让用户以为 App 把他踢出去了。
+ * 反而会让用户以为 App 把他踢出去了。考试认证那两条域名（[isExamHost]）
+ * 是 2026-12-23 为「经典等级考」成绩查询专开的，也是 https（非标端口 9200 也是
+ * https，不需要放开明文流量，manifest 的 networkSecurityConfig 不用动）。
  *
  * @return true = 拦下
  */
@@ -140,7 +164,7 @@ internal fun shouldBlockNavigation(url: android.net.Uri): Boolean {
     // intent://、wxwork://、tel: 交给 WebView 会 ERR_UNKNOWN_URL_SCHEME（白屏）
     if (scheme != "http" && scheme != "https") return true
     val host = url.host ?: return true
-    return !isCampusHost(host)
+    return !isAllowedServiceHost(host)
 }
 
 /**
@@ -170,6 +194,16 @@ fun CampusWebScreen(url: String, title: String, onClose: () -> Unit) {
     var loading by remember { mutableStateOf(true) }
     var canGoBack by remember { mutableStateOf(false) }
     val web = remember { mutableStateOf<WebView?>(null) }
+    val ctx = LocalContext.current
+    /*
+     * 右上角「⋮」菜单的开关，以及当前网页地址。
+     *
+     * 地址要单独跟踪：用户可能从入口页点进了二级页 / 登录后跳转，这时
+     * 「用其他浏览器打开」应当打开用户眼前的这一页，而不是最初的入口 URL。
+     * 还没发生任何跳转（或拿不到）时退回传入的初始 url。
+     */
+    var menuOpen by remember { mutableStateOf(false) }
+    var currentUrl by remember { mutableStateOf(url) }
 
     /*
      * BACK 先回退网页，退到头才让 Activity 收（= 关页面）。
@@ -204,7 +238,41 @@ fun CampusWebScreen(url: String, title: String, onClose: () -> Unit) {
                 overflow = TextOverflow.Ellipsis,
                 modifier = Modifier.weight(1f),
             )
-            Spacer(Modifier.size(38.dp))
+            /*
+             * 右上角「⋮」→「用其他浏览器打开」。
+             *
+             * 2026-12-23 加：有些系统在 App 的 WebView 里就是不好用（排版、下载、
+             * 要调起别的 App），总得给用户一条退路。放到系统浏览器里打开的仍是
+             * 当前这一页的地址（见 [currentUrl]）；对所有走内置浏览器的学校服务页生效。
+             */
+            Box {
+                IconButton(onClick = { menuOpen = true }, modifier = Modifier.size(38.dp)) {
+                    Icon(
+                        AppIcons.MoreVert,
+                        contentDescription = "更多",
+                        tint = scheme.onSurface,
+                        modifier = Modifier.size(20.dp),
+                    )
+                }
+                DropdownMenu(
+                    expanded = menuOpen,
+                    onDismissRequest = { menuOpen = false },
+                ) {
+                    DropdownMenuItem(
+                        text = {
+                            Text(
+                                "用其他浏览器打开",
+                                fontSize = 13.sp,
+                                color = scheme.onSurface,
+                            )
+                        },
+                        onClick = {
+                            menuOpen = false
+                            openInBrowser(ctx, currentUrl.ifBlank { url })
+                        },
+                    )
+                }
+            }
         }
 
         // 进度条：加载中显示真实百分比，加载完变成一条细的完成线再淡出
@@ -244,10 +312,13 @@ fun CampusWebScreen(url: String, title: String, onClose: () -> Unit) {
                                 progress = 0
                                 loading = true
                                 canGoBack = v?.canGoBack() == true
+                                // 重定向 / 点链接之后地址栏跟着走，「用其他浏览器打开」才开的是眼前这页
+                                if (!u.isNullOrBlank()) currentUrl = u
                             }
 
                             override fun onPageFinished(v: WebView?, u: String?) {
                                 canGoBack = v?.canGoBack() == true
+                                if (!u.isNullOrBlank()) currentUrl = u
                                 if (v == null) {
                                     loading = false
                                     return
@@ -287,7 +358,11 @@ fun CampusWebScreen(url: String, title: String, onClose: () -> Unit) {
                             override fun shouldOverrideUrlLoading(
                                 v: WebView,
                                 request: WebResourceRequest,
-                            ): Boolean = shouldBlockNavigation(request.url)
+                            ): Boolean {
+                                if (shouldBlockNavigation(request.url)) return true
+                                currentUrl = request.url.toString()
+                                return false
+                            }
                         }
                         loadUrl(url)
                         web.value = this

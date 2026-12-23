@@ -120,6 +120,51 @@ class WidgetApplyTest {
     }
 
     @Test
+    fun `4x4小部件展示未来课日时表头跟着换成那一天`() {
+        // 第 2 周周一有课，今天是第 1 周周六 10:00（周六没课）
+        val snap = snapshot(
+            s("下周一课", weekday = 1, startUnit = 1, endUnit = 2, startTime = "08:30", endTime = "10:00", week = 2),
+        )
+        val saturday = monday.plusDays(5).atTime(10, 0)
+        val root = TimelineWidget().build(context, 1, snap, saturday).apply(context, FrameLayout(context))!!
+        assertEquals(
+            "第 2 周 · 9月14日 周一",
+            root.findViewById<android.widget.TextView>(R.id.widget_header).text.toString(),
+        )
+        assertEquals(
+            "下周一课",
+            root.findViewById<android.widget.TextView>(R.id.tl1_name).text.toString(),
+        )
+
+        // 今天还有没上完的课：表头保持今天（不写成未来日期）
+        val todayRoot = TimelineWidget().build(context, 1, datasets()[2].second, now)
+            .apply(context, FrameLayout(context))!!
+        assertEquals(
+            "第 1 周 · 9月7日 周一",
+            todayRoot.findViewById<android.widget.TextView>(R.id.widget_header).text.toString(),
+        )
+    }
+
+    @Test
+    fun `4x4小部件七天内没课时显示空态并保留今天表头`() {
+        // 只有第 1 周周二有课；今天周六 → 未来 7 天都没有课
+        val snap = snapshot(
+            s("周二课", weekday = 2, startUnit = 1, endUnit = 2, startTime = "08:30", endTime = "10:00", week = 1),
+        )
+        val saturday = monday.plusDays(5).atTime(10, 0)
+        val root = TimelineWidget().build(context, 1, snap, saturday).apply(context, FrameLayout(context))!!
+        assertEquals(
+            "第 1 周 · 9月12日 周六",
+            root.findViewById<android.widget.TextView>(R.id.widget_header).text.toString(),
+        )
+        assertEquals(View.VISIBLE, root.findViewById<View>(R.id.widget_empty).visibility)
+        assertEquals(
+            "七天内没课",
+            root.findViewById<android.widget.TextView>(R.id.widget_empty).text.toString(),
+        )
+    }
+
+    @Test
     fun `三日部件不允许出现ScrollView`() {
         // 上一版的「加载时出现问题」就是 69 个视图 + ScrollView 的深嵌套。
         // 这条断言把「别再放回去」写死在这里。

@@ -24,8 +24,8 @@ class VersionTest {
 
     @Test
     fun `版本名与期望值一致`() {
-        assertEquals("1.5.4", BuildConfig.VERSION_NAME)
-        assertEquals(10504, BuildConfig.VERSION_CODE)
+        assertEquals("1.5.5", BuildConfig.VERSION_NAME)
+        assertEquals(10505, BuildConfig.VERSION_CODE)
     }
 
     @Test

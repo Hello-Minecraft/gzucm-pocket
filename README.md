@@ -216,7 +216,7 @@ app_token=和函数环境变量 APP_TOKEN 相同的串
 ./gradlew testDebugUnitTest
 ```
 
-788 项单元测试与截图测试（Robolectric），覆盖：
+910 项单元测试与截图测试（Robolectric），覆盖：
 
 | 测试 | 说明 |
 |---|---|

@@ -17,7 +17,14 @@ import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
+import com.gzucm.pocket.BuildConfig
 import com.gzucm.pocket.core.Campus
+import com.gzucm.pocket.core.ClassicExam
+import com.gzucm.pocket.core.NoticeAction
+import com.gzucm.pocket.core.NoticeItem
+import com.gzucm.pocket.core.NoticePage
+import com.gzucm.pocket.core.NoticeTarget
+import com.gzucm.pocket.ui.components.RemoteNoticeDialog
 import com.gzucm.pocket.ui.adaptive.AppNavigationRail
 import com.gzucm.pocket.ui.adaptive.LocalContentLeadingInset
 import com.gzucm.pocket.ui.adaptive.NavRailItem
@@ -355,6 +362,40 @@ fun RootScreen(vm: AppViewModel = viewModel()) {
         androidx.activity.result.contract.ActivityResultContracts.RequestPermission()
     ) { granted -> notifyOk = granted }
     val prefs = remember { com.gzucm.pocket.core.SessionStore(ctx0.applicationContext) }
+
+    /*
+     * 云端通用通知 + 经典等级考期次（2026-12-23 定）。
+     *
+     * noticeNow 每 60 秒走一次：App 停在页面上时，通知的时间窗到了 / 过了也能
+     * 自动出现、自然消失（不改任何状态、不发网络请求）。
+     */
+    var noticeNow by remember { mutableStateOf(System.currentTimeMillis()) }
+    LaunchedEffect(Unit) {
+        while (true) {
+            delay(60_000)
+            noticeNow = System.currentTimeMillis()
+        }
+    }
+    val noticeConfig = vm.noticeConfig
+    val noticeTick = vm.noticeUiTick
+    // 合并后的考级期次：远端 exams 覆盖同 id 本地期次、追加新期次；没远端就只用内置兜底
+    val examSessions = remember(noticeConfig) { ClassicExam.mergedSessions(noticeConfig.exams) }
+    // 此刻该弹的通用通知弹窗（登录页不弹；同一时刻只取优先级最高的一条）
+    val noticeDialog: NoticeItem? = remember(noticeConfig, noticeTick, noticeNow, state.phase, vm.campus) {
+        if (state.phase == Phase.NeedLogin) null
+        else noticeConfig.pickDialog(
+            nowMs = noticeNow,
+            versionCode = BuildConfig.VERSION_CODE,
+            campus = vm.campus,
+            dismissed = prefs.noticeDismissed,
+            hiddenThisSession = vm.hiddenNoticeKeys(),
+        )
+    }
+    // 今日页顶部横幅（最高优先级的有效 banner；不受「不再提醒」影响，窗口过期自然消失）
+    val noticeBanner: NoticeItem? = remember(noticeConfig, noticeNow, vm.campus) {
+        noticeConfig.pickBanner(noticeNow, BuildConfig.VERSION_CODE, vm.campus)
+    }
+
     // 默认启动页由用户在设置里选
     var tab by remember {
         mutableStateOf(
@@ -499,6 +540,13 @@ fun RootScreen(vm: AppViewModel = viewModel()) {
     var showSettings by remember { mutableStateOf(false) }
     var showEcardSync by remember { mutableStateOf(false) }
     var showRebindGuide by remember { mutableStateOf(false) }
+    // 绑定指引面板是否按「还没绑定」的口径展示标题（默认仍是「换宿舍了怎么办」）
+    var rebindGuideForBind by remember { mutableStateOf(false) }
+    // 同步完成后「没查到 / 0 度」的居中提示（2026-12-23）
+    var showPowerBindDialog by remember { mutableStateOf(false) }
+    var powerBindReason by remember {
+        mutableStateOf(com.gzucm.pocket.ui.power.PowerBindReason.UNKNOWN)
+    }
     var showDonate by remember { mutableStateOf(false) }
     var showAbout by remember { mutableStateOf(false) }
     // 「导出课表」子页面（复制分享串 / 导出 JSON 文件），和关于、打赏同一层级
@@ -546,6 +594,52 @@ fun RootScreen(vm: AppViewModel = viewModel()) {
     var showTodaySections by remember { mutableStateOf(false) }
     // 工作台：从成绩卡片进去的那一层，以及正在用内嵌网页打开的学校服务
     var showGradesFromWorkbench by remember { mutableStateOf(false) }
+
+    /*
+     * 进成绩页时的初始 Tab 与「第几次进入」key。
+     *
+     * 默认 0（课程成绩）；通用通知的 `OPEN_PAGE level` 会设成 1（考级 Tab）。
+     * gradesEntryKey 递增强制重建 GradesScreen（它内部的 tab 是 remember 的，
+     * 已经停在成绩页时再收到「去考级」也能切过去）。
+     */
+    var gradesInitialTab by remember { mutableIntStateOf(0) }
+    var gradesEntryKey by remember { mutableIntStateOf(0) }
+
+    /**
+     * 执行一条云端通知动作（通用弹窗 / 今日页横幅共用）。
+     * 调用方负责在调用前把「本次弹窗」关掉；DISMISS 由这里写持久化。
+     */
+    fun runNoticeAction(notice: NoticeItem, action: NoticeAction) {
+        when (val target = action.target) {
+            is NoticeTarget.OpenUrl -> runCatching {
+                ctx0.startActivity(
+                    com.gzucm.pocket.ui.workbench.CampusWebActivity.intent(
+                        ctx0,
+                        target.url,
+                        notice.title.ifBlank { "通知" },
+                        false,
+                    ),
+                )
+            }
+            is NoticeTarget.OpenPage -> when (target.page) {
+                NoticePage.GRADES -> {
+                    gradesInitialTab = 0
+                    gradesEntryKey++
+                    showGradesFromWorkbench = true
+                    tab = Tab.Workbench
+                }
+                NoticePage.LEVEL -> {
+                    gradesInitialTab = 1
+                    gradesEntryKey++
+                    showGradesFromWorkbench = true
+                    tab = Tab.Workbench
+                }
+                NoticePage.POWER -> tab = Tab.Power
+                NoticePage.TODAY -> tab = Tab.Today
+            }
+            NoticeTarget.Dismiss -> vm.dismissNoticeForever(notice)
+        }
+    }
     /*
      * 「工作台默认打开成绩页」。
      *
@@ -575,26 +669,44 @@ fun RootScreen(vm: AppViewModel = viewModel()) {
     var focusRelogin by remember { mutableStateOf(false) }
 
     /**
-     * 电费同步策略（2026-10-30 改）。
+     * 电费同步策略（2026-12-23 致辉改口径：**今日同步成功过就不同步**）。
      *
-     * 之前是「每天首次打开 App 挂一个 1dp 隐藏 WebView 静默同步」，但那条路
-     * 一直失败：页面被判为不可见 → JS 定时器被系统节流 → 分页循环跑不完，
-     * 经常只拿到余额、拿不到明细，用户最后还是得手动点一次。
+     * 上午定的是「每次进电费页都弹一次」，实际用起来太频繁，下午收回为：
+     *   · 今天（本地自然日）已经成功同步过一次（prefs.powerCheckedAt 是今天）→
+     *     不弹，直接用当天结果；想立刻刷新可以点电费页里的「更新」
+     *   · 今天还没成功过（从没同步 / 上次是昨天或更早 / 跨了午夜）→
+     *     进入电费页自动弹一次
+     *   · 刚失败过且还在 10 分钟冷却内 → 不弹，免得反复打断
+     *     （判定统一在 [com.gzucm.pocket.core.PowerAlert.shouldAutoSyncOnEnter]）
+     *   · 本次停留只弹一次：用户手动关掉后不再重弹，重组 / state 变化也不重弹；
+     *     离开电费页标记复位，下次进来按上面的条件重新判
+     *   · 不看缓存新旧，也**不看有没有一卡通会话**（没会话时弹窗里的 WebView
+     *     会自己走到登录页，用户可以在弹窗里登录并同步）
      *
-     * 现在只保留**弹窗**这一条：进电费页时，如果数据过期（超 2 小时）
-     * 或是刚登录/刚手动同步过，就自动弹一次。弹窗看得见进度，也确实能成功。
-     * 不打开电费页就不打扰 —— 首页电费卡会标明数据有多旧。
+     * 不拿 vm.powerDirty 做触发条件：「今日已成功同步过就不同步」优先。手动同步 /
+     * 刚登录都会打 powerDirty，拿它短路会让点完同步再进电费页又弹；失败分支仍照旧
+     * 清掉它（见 onPowerSyncFailed），不会绕过上面的冷却。
+     *
+     * 同步窗的逻辑本身不变（[EcardSyncSheet]）。
      */
-    // 进电费页时按需自动弹窗
+    var powerAutoSyncFired by androidx.compose.runtime.saveable.rememberSaveable {
+        mutableStateOf(false)
+    }
     LaunchedEffect(tab, state.phase) {
-        if (tab != Tab.Power) return@LaunchedEffect
+        if (tab != Tab.Power) {
+            // 离开电费页就复位，下次进来按「今天是否已成功同步过」重新判
+            powerAutoSyncFired = false
+            return@LaunchedEffect
+        }
         if (state.phase != Phase.Ready) return@LaunchedEffect
-        // 没有一卡通会话时弹窗也是跳 SSO，先不打扰
-        if (!com.gzucm.pocket.core.Net.cookies.has("ecard.gzucm.edu.cn")) return@LaunchedEffect
-        val need = vm.powerDirty || com.gzucm.pocket.core.PowerAlert.needsAutoSync(
-            prefs.powerCheckedAt, prefs.lastPowerAttemptAt, System.currentTimeMillis(),
+        if (powerAutoSyncFired) return@LaunchedEffect
+        powerAutoSyncFired = true
+        // 现读 prefs：本页刚同步成功 / 刚失败都会立刻写进去，离开再进读到的是最新值
+        val needSync = com.gzucm.pocket.core.PowerAlert.shouldAutoSyncOnEnter(
+            lastCheckedAt = prefs.powerCheckedAt,
+            lastAttemptAt = prefs.lastPowerAttemptAt,
         )
-        if (need && !showEcardSync) showEcardSync = true
+        if (needSync && !showEcardSync) showEcardSync = true
     }
 
     Surface(Modifier.fillMaxSize(), color = MaterialTheme.colorScheme.background) {
@@ -729,6 +841,13 @@ fun RootScreen(vm: AppViewModel = viewModel()) {
                             progressTotal = state.progressTotal,
                             hasUpdate = vm.hasUpdate,
                             notice = state.message,
+                            // 云端通用通知横幅（placement == banner）与点击动作
+                            noticeBanner = noticeBanner,
+                            onNoticeBannerClick = {
+                                val b = noticeBanner
+                                val action = b?.primaryAction
+                                if (b != null && action != null) runNoticeAction(b, action)
+                            },
                             /*
                              * 班级日程那行绑在「待办与日程」卡里，不单独成块
                              * （致辉 2026-11-22 定的：状态 + 入口合在一张卡里，
@@ -787,8 +906,27 @@ fun RootScreen(vm: AppViewModel = viewModel()) {
                         )
 
                         Tab.Workbench -> {
+                            // 进工作台 / 成绩页再碰一次通知门控（每日已拉过就被挡住，不产生额外调用）
+                            LaunchedEffect(Unit) { vm.refreshNoticeIfDue() }
                             if (showGradesFromWorkbench) {
                                 LaunchedEffect(Unit) { vm.loadGrades() }
+                                /*
+                                 * 经典等级考成绩查询提醒（2026-12-23 云端化）。
+                                 *
+                                 * 现算：窗口开着才把 session 传下去（窗口外 / 过期 = null，
+                                 * 横幅和弹窗都不出现）。期次 = 云端 exams 与内置兜底合并
+                                 * （examSessions，见 ClassicExam.mergedSessions）——
+                                 * 远端配置到达后 noticeConfig 是 Compose state，这里自动
+                                 * 重算；GradesScreen 的弹窗按 examSession.id 重置，所以
+                                 * 「进成绩页时远端还没回来、之后才到」也能补弹。
+                                 *
+                                 * 「不再提醒」同样现读 prefs：只有本页会改它；点完弹窗即时
+                                 * 关闭，下次再进成绩页时这里重新读到的就是新值。
+                                 */
+                                val examSession = remember(examSessions, noticeNow) {
+                                    ClassicExam.activeAt(noticeNow, examSessions)
+                                }
+                                androidx.compose.runtime.key(gradesEntryKey) {
                                 GradesScreen(
                                     grades = state.grades,
                                     levels = state.levels,
@@ -810,12 +948,44 @@ fun RootScreen(vm: AppViewModel = viewModel()) {
                                         focusRelogin = true
                                     },
                                     onBack = { showGradesFromWorkbench = false },
+                                    // 通用通知 OPEN_PAGE level 进来时落在考级 Tab；默认 0 课程成绩
+                                    initialTabIndex = gradesInitialTab,
+                                    examSession = examSession,
+                                    examDismissed = examSession != null &&
+                                        prefs.isExamReminderDismissed(examSession.id),
+                                    /*
+                                     * 去查询：内置浏览器直达官方成绩查询登录页。
+                                     * 不记「不再提醒」—— 点去查询只是想现在查，不代表以后不要提醒。
+                                     */
+                                    onOpenExamQuery = {
+                                        val s = examSession
+                                        if (s != null) {
+                                            ctx0.startActivity(
+                                                com.gzucm.pocket.ui.workbench.CampusWebActivity
+                                                    .intent(
+                                                        ctx0,
+                                                        s.queryUrl,
+                                                        com.gzucm.pocket.core.ClassicExam.QUERY_TITLE,
+                                                        s.desktopMode,
+                                                    ),
+                                            )
+                                        }
+                                    },
+                                    // 不再提醒：按期次记进 prefs（旧键不动）；考级页横幅不受影响
+                                    onExamNeverRemind = {
+                                        examSession?.let { prefs.dismissExamReminder(it.id) }
+                                    },
                                 )
+                                } // key(gradesEntryKey)
                             } else {
                                 com.gzucm.pocket.ui.workbench.WorkbenchScreen(
                                     studentName = state.studentCard?.name,
                                     gradeCount = state.grades.size,
-                                    onOpenGrades = { showGradesFromWorkbench = true },
+                                    onOpenGrades = {
+                                        gradesInitialTab = 0
+                                        gradesEntryKey++
+                                        showGradesFromWorkbench = true
+                                    },
                                     onOpenApp = { app ->
                                         /*
                                          * 只有真正在 App 内打开的（WEB）才计入「常用」。
@@ -882,7 +1052,12 @@ fun RootScreen(vm: AppViewModel = viewModel()) {
                                 // 一卡通会话独立于课表会话：研究生登录后它是空的，
                                 // 空态要显示「登录一卡通」而不是「读不到数据」
                                 ecardLoggedIn = state.ecardLoggedIn,
-                            onOpenRebindGuide = { showRebindGuide = true },
+                            onOpenRebindGuide = {
+                                val p = state.power
+                                // 空态 / 余额未知 / 0 度 → 按「还没绑定」口径展示指引
+                                rebindGuideForBind = p == null || !p.balanceKnown || p.balance == 0.0
+                                showRebindGuide = true
+                            },
                             powerAlertOn = vm.powerAlertOn,
                             onPowerAlertChange = { on ->
                                 vm.setPowerAlert(on)
@@ -897,6 +1072,31 @@ fun RootScreen(vm: AppViewModel = viewModel()) {
                 }
             }
         }
+    }
+
+    /*
+     * 云端通用通知弹窗（2026-12-23 加）。
+     *
+     * 挂在这一层（Surface 之外、所有 Tab 之上）：任何页面都能弹；登录页不弹
+     * （noticeDialog 计算时已排除 Phase.NeedLogin）。同一时刻只取优先级最高的一条。
+     *   · 点动作：先关本次（同一次运行不再弹），再执行跳转 / 开内置浏览器；
+     *     DISMISS 动作不关本次了事，而是永久记下 `id:revision`（revision 变了重新提醒）
+     *   · 点遮罩 / 返回键：只关本次，不写任何标记（重启 App 若未点不再提醒还会再弹）
+     */
+    if (noticeDialog != null) {
+        val dialogItem = noticeDialog
+        RemoteNoticeDialog(
+            notice = dialogItem,
+            onAction = { action ->
+                if (action.target is NoticeTarget.Dismiss) {
+                    vm.dismissNoticeForever(dialogItem)
+                } else {
+                    vm.closeNoticeForNow(dialogItem)
+                    runNoticeAction(dialogItem, action)
+                }
+            },
+            onDismiss = { vm.closeNoticeForNow(dialogItem) },
+        )
     }
 
     // 打赏已并入设置面板作为子页面（见下方 AdaptiveSheet 里的 showDonate 分支），
@@ -1044,19 +1244,55 @@ fun RootScreen(vm: AppViewModel = viewModel()) {
                 if (info != null) {
                     vm.applyEcardSync(info, daily)
                 } else {
-                    // 记下尝试时间：失败后 10 分钟内不再自动弹，免得反复打断。
-                    // 同时清掉 powerDirty，否则它会短路冷却判定（见 onPowerSyncFailed）
+                    // 记下尝试时间：失败后 10 分钟内不再自动弹，免得反复打断
+                    // （PowerAlert.shouldAutoSyncOnEnter 的冷却）。同时清掉 powerDirty
+                    //（见 onPowerSyncFailed），保持「失败不算成功、今天还会再试」的语义
                     prefs.lastPowerAttemptAt = System.currentTimeMillis()
                     vm.onPowerSyncFailed()
                     if (err != null) vm.showPowerError(err)
+                    // 同步确实结束了但没拿到任何有效结果 → 提示去小程序绑定
+                    vm.promptPowerBind(com.gzucm.pocket.ui.power.PowerBindReason.UNKNOWN)
                 }
             },
         onDismiss = { showEcardSync = false },
     )
 
+    /*
+     * 同步结束后的绑定提示（2026-12-23）。
+     *
+     * 只认 state.powerBindPromptSeq 的递增 —— 这个序号只在真正拿到一次同步结果
+     * （失败 / 未知 / 0 度）时由 ViewModel 递增；用户手动关同步窗不递增，
+     * 因此不会误弹。序号按 rememberSaveable 记「上一条已处理」，对话框关掉即止，
+     * 不会因为页面重组又冒出来。
+     */
+    var lastPowerBindSeq by androidx.compose.runtime.saveable.rememberSaveable {
+        mutableIntStateOf(0)
+    }
+    LaunchedEffect(state.powerBindPromptSeq) {
+        val seq = state.powerBindPromptSeq
+        if (seq > lastPowerBindSeq) {
+            lastPowerBindSeq = seq
+            powerBindReason = state.powerBindPromptReason
+            showPowerBindDialog = true
+        }
+    }
+    if (showPowerBindDialog) {
+        com.gzucm.pocket.ui.power.PowerBindDialog(
+            reason = powerBindReason,
+            onOpenGuide = {
+                showPowerBindDialog = false
+                rebindGuideForBind = true
+                showRebindGuide = true
+            },
+            onDismiss = { showPowerBindDialog = false },
+        )
+    }
+
     com.gzucm.pocket.ui.power.RebindGuideSheet(
         onDismiss = { showRebindGuide = false },
         visible = showRebindGuide,
+        heading = if (rebindGuideForBind) "在小程序里绑定宿舍" else "换宿舍了怎么办",
+        paneTitle = if (rebindGuideForBind) "绑定宿舍指引" else "换宿舍怎么办",
     )
 
     /*

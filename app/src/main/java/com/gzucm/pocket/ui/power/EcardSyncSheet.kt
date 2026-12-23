@@ -438,6 +438,25 @@ internal const val EXTRACT_JS = """
     return '';
   }
 
+  // ── 数值归一（2026-12-23）──
+  // 欠费时余额是负数：页面/接口可能给 `-2.50`、Unicode 负号 `−2.50` / 全角 `－2.50`
+  // 或 HTML 实体 `&minus;2.50`。以前 emit 里 replace(/[^\d.]/g, '') 会把负号直接删掉，
+  // 欠费就显示成正数。这里先把符号 / 全角数字归一成 ASCII，再抽第一个带符号数字。
+  function normNum(s) {
+    return String(s == null ? '' : s)
+      .replace(/&minus;|&ndash;|&mdash;|&#45;|&#x2d;|&#x2212;|&#8722;|&#8211;|&#8212;|&#xff0d;|&#65293;/gi, '-')
+      .replace(/[\u2212\uFF0D\uFE63\u2012\u2013\u2014\u2015]/g, '-')
+      .replace(/[\uFF10-\uFF19]/g, function(ch) {
+        return String.fromCharCode(ch.charCodeAt(0) - 0xFEE0);
+      })
+      .replace(/\uFF0E/g, '.')
+      .replace(/,/g, '');
+  }
+  function signedNum(s) {
+    var m = normNum(s).match(/-?\d+(\.\d+)?/);
+    return m ? m[0] : '';
+  }
+
   var area = val('schoolAreaNo');
   var bld = val('buildingNo');
   var room = val('roomNum');
@@ -500,16 +519,15 @@ internal const val EXTRACT_JS = """
   }
 
   function emit(balanceNum, source, rawTips, rawJson) {
-    // 接口给的是「3.23」但也可能是「3.23度」/「剩余电量：3.23」，
-    // 先把所有非数字字符剥掉，否则 Kotlin 的 toDoubleOrNull 会失败变成 0。
-    var clean = String(balanceNum == null ? '' : balanceNum).replace(/[^\d.]/g, '');
-    if (clean === '' || isNaN(parseFloat(clean))) {
-      // 接口值不可用，退回页面文字里最后一个数字
-      var m = String(rawTips || '').match(/([\d.]+)/);
-      clean = m ? m[1] : '';
+    // 接口给的是「3.23」但也可能是「3.23度」/「剩余电量：3.23」/ 欠费「-2.50」，
+    // 抽第一个带符号数字（保留负号），否则 Kotlin 的 toDoubleOrNull 会失败或丢符号。
+    var clean = signedNum(balanceNum);
+    if (clean === '') {
+      // 接口值不可用，退回页面文字里第一个带符号数字
+      clean = signedNum(rawTips);
     }
     // 一个数字都没拿到：不要发「0 度」，那会把已有数据覆盖成 0
-    if (clean === '' || isNaN(parseFloat(clean))) {
+    if (clean === '') {
       GzBridge.fail('没拿到余额（可能未登录），保持原数据不动');
       return;
     }
@@ -634,8 +652,8 @@ internal const val EXTRACT_JS = """
           var v2 = numFromJson(got2);
           var tips2 = powerTipsText();
           if (v2 !== null) { emit(v2, 'hook-after-click', tips2, got2); return; }
-          var m2 = (tips2.match(/([\d.]+)/) || [])[1];
-          if (m2 !== undefined) { emit(m2, 'dom', tips2, got2 || ''); return; }
+          var m2 = signedNum(tips2);
+          if (m2 !== '') { emit(m2, 'dom', tips2, got2 || ''); return; }
           diagnose(tips2);
         }, 1200);
         return;
